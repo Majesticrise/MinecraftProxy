@@ -133,6 +133,10 @@ class ChunkData:
     data: bytes
     block_entities: list[dict] = field(default_factory=list)
     heightmaps: dict[str, Any] = field(default_factory=dict)
+    # 完成度分数：服务端可能对同一区块分阶段重发（先骨架、后完整；
+    # 先无光照、后补光照）。提取器据此判断「后到的版本是否更完整」，
+    # 避免更完整的版本被去重跳过。数值越大越完整。
+    completeness: int = 0
 
 
 DIMENSION_IDS = {
@@ -178,6 +182,45 @@ _LEGACY_DIMENSION_NAMES = {
 def _dimension_name_from_id(dimension_id: int) -> str:
     """把旧版维度整数 ID 转为维度名；未知 ID（模组）用 dimension_<n> 占位"""
     return _LEGACY_DIMENSION_NAMES.get(dimension_id, f"dimension_{dimension_id}")
+
+
+def _chunk_completeness(parsed: ParsedChunk) -> int:
+    """
+    估算一个区块的「完成度」分数（越大越完整）。
+
+    服务端可能对同一区块分阶段重发：
+      * 先发地形骨架（节少 / 无光照），后发完整区块
+      * 先发无光照版本，随后用 Update Light 补光照
+
+    区块包本身**没有 Status 字段**（那是磁盘格式专有），因此只能从
+    实际内容推断。这里用三个独立指标加权，任一维度更完整都会提高分数：
+
+    ==================  ==========================================
+    指标                说明
+    ==================  ==========================================
+    非空节数            有实体的节越多，说明地形越完整
+    光照覆盖节数        带 SkyLight/BlockLight 的节越多越完整
+    方块实体数          方块实体是后补的，多者更完整
+    高度图数量          完整区块通常带 2 个以上高度图
+    ==================  ==========================================
+
+    注意：分数只用于**同一区块**不同版本之间的比较，绝对值无意义。
+    """
+    non_empty = 0
+    lit = 0
+    for section in parsed.sections:
+        if section.block_count > 0:
+            non_empty += 1
+            if section.sky_light is not None or section.block_light is not None:
+                lit += 1
+    # 权重：非空节 > 光照 > 方块实体 > 高度图
+    # （非空节最能反映地形是否已下发；光照次之；后两者是增量补充）
+    return (
+        non_empty * 1000
+        + lit * 100
+        + min(len(parsed.block_entities), 99) * 10
+        + min(len(parsed.heightmaps), 9)
+    )
 
 
 def _handler_name(packet_name: str) -> str:
@@ -1203,6 +1246,7 @@ class ProtocolParser:
             data=compress_chunk_nbt(raw_nbt),
             block_entities=block_entities,
             heightmaps=parsed.heightmaps,
+            completeness=_chunk_completeness(parsed),
         )
 
         logger.debug(f"捕获区块 ({parsed.x}, {parsed.z})，NBT {len(raw_nbt)} 字节")

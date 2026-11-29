@@ -498,6 +498,14 @@ class ChunkExtractor:
         self._saved_keys: set[tuple[Any, int, int]] = set()
         # 去重键的插入顺序（用于 LRU 淘汰，防止内存无限增长）
         self._saved_order: deque[tuple[Any, int, int]] = deque()
+        # 已保存区块的「完成度」分数：(维度, x, z) -> score。
+        #
+        # 为什么需要它：服务端可能对同一区块**分阶段重发**（先发地形骨架、
+        # 后发完整区块；或先发无光照版本、再补光照）。若只按 (维度,x,z)
+        # 去重，后发的更完整版本会被当成重复而丢弃，最终落盘的是残缺区块，
+        # 且用户完全无感知（日志只显示「成功=N」）。
+        # 因此记录每个区块的完成度，只有**更高完成度**才允许覆盖。
+        self._saved_scores: dict[tuple[Any, int, int], int] = {}
         # 正在进行的写入任务（会话结束前需要 await，防止丢数据）
         self._pending_writes: set[asyncio.Task] = set()
         # 写入区块 NBT 的 DataVersion（影响游戏如何做数据升级）
@@ -527,9 +535,11 @@ class ChunkExtractor:
             chunk_z = int(chunk_data.z)
             nbt_data = chunk_data.data
             block_entities = list(getattr(chunk_data, "block_entities", []) or [])
+            score = int(getattr(chunk_data, "completeness", 0) or 0)
         elif isinstance(chunk_data, tuple) and len(chunk_data) == 3:
             chunk_x, chunk_z, nbt_data = chunk_data
             block_entities = []
+            score = 0
         else:
             logger.error(f"无效的区块数据格式: {type(chunk_data)}")
             self.stats["chunks_failed"] += 1
@@ -537,7 +547,14 @@ class ChunkExtractor:
 
         key = (dimension, chunk_x, chunk_z)
         if key in self._saved_keys:
-            return True
+            # 已完成度足够高 -> 视为重复，直接跳过
+            if score <= self._saved_scores.get(key, 0):
+                return True
+            # 否则是「更完整的版本」，允许覆盖（不跳过）
+            logger.debug(
+                f"区块 ({chunk_x}, {chunk_z}) 收到更完整版本"
+                f"（完成度 {score} > {self._saved_scores.get(key, 0)}），重新写入"
+            )
         if not nbt_data:
             self.stats["chunks_failed"] += 1
             return False
@@ -552,7 +569,7 @@ class ChunkExtractor:
             self.stats["chunks_failed"] += 1
             return False
 
-        self._track_key(key)
+        self._track_key(key, score)
         self.stats["chunks_saved"] += 1
         self.stats["dimensions"].add(str(dimension))
         if block_entities:
@@ -566,13 +583,19 @@ class ChunkExtractor:
         return True
 
     # ------------------------------------------------------------ 去重/生命周期
-    def _track_key(self, key: tuple[Any, int, int]) -> None:
-        """记录已保存键，超出上限时按 FIFO 淘汰最旧的（防止内存无限增长）"""
+    def _track_key(self, key: tuple[Any, int, int], score: int = 0) -> None:
+        """记录已保存键与完成度，超出上限时按 FIFO 淘汰最旧的（防止内存无限增长）"""
+        is_new = key not in self._saved_keys
         self._saved_keys.add(key)
+        self._saved_scores[key] = max(score, self._saved_scores.get(key, 0))
+        if not is_new:
+            # 覆盖写入：不重复进 FIFO，避免同一区块挤占淘汰队列
+            return
         self._saved_order.append(key)
         while len(self._saved_order) > MAX_TRACKED_CHUNKS:
             oldest = self._saved_order.popleft()
             self._saved_keys.discard(oldest)
+            self._saved_scores.pop(oldest, None)
 
     def track_write(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         """登记一个写入协程，供会话结束前统一 await（防止任务被丢弃）"""

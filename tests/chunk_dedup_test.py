@@ -1,0 +1,232 @@
+"""
+区块去重「完成度」回归测试
+
+背景（2026-11-29 修复的真实 bug）
+---------------------------------
+`ChunkExtractor.save_chunk` 原先只按 `(维度, x, z)` 去重。但服务端可能对
+**同一区块分阶段重发**：
+
+* 先发地形骨架（节少 / 无光照），后发完整区块
+* 先发无光照版本，随后用 Update Light 补光照
+
+后发的更完整版本被当成重复而丢弃 → 最终落盘的是残缺区块，
+且用户完全无感知（日志只显示「成功=N」）。
+
+修复：给 `ChunkData` 增加 `completeness` 分数，只有更高完成度才允许覆盖。
+
+运行: python tests/chunk_dedup_test.py
+"""
+
+import asyncio
+import os
+import sys
+import tempfile
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import core.nbt as nbt
+from core.chunk_extractor import ChunkExtractor
+from core.chunk_format import ChunkSection, ParsedChunk
+from core.protocol import ChunkData, _chunk_completeness
+
+PASS = 0
+FAIL = 0
+
+
+def check(label, condition, extra=""):
+    global PASS, FAIL
+    if condition:
+        PASS += 1
+        print(f"  [OK]   {label}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {label}" + (f"  ({extra})" if extra else ""))
+
+
+def make_chunk(x: int, z: int, n_sections: int, light: bool) -> bytes:
+    """构造一个最小可加载的区块 NBT（zlib 压缩）"""
+    sections = []
+    for i in range(n_sections):
+        sec: dict = {
+            "Y": nbt.Byte(-4 + i),
+            "block_count": nbt.Short(4096),
+            "block_states": nbt.compound({
+                "palette": nbt.List(nbt.TAG_COMPOUND, [
+                    nbt.compound({"Name": nbt.String("minecraft:stone")})
+                ]),
+            }),
+        }
+        if light:
+            sec["SkyLight"] = nbt.ByteArray([0xFF] * 2048)
+        sections.append(nbt.compound(sec))
+    root = {
+        "DataVersion": nbt.Int(4556),
+        "xPos": nbt.Int(x),
+        "zPos": nbt.Int(z),
+        "yPos": nbt.Int(-4),
+        "Status": nbt.String("full"),
+        "sections": nbt.List(nbt.TAG_COMPOUND, sections),
+        "block_entities": nbt.List(nbt.TAG_COMPOUND, []),
+        "Heightmaps": nbt.compound({}),
+        "structures": nbt.compound({
+            "References": nbt.LongArray([]), "starts": nbt.compound({}),
+        }),
+        "block_ticks": nbt.List(nbt.TAG_COMPOUND, []),
+        "fluid_ticks": nbt.List(nbt.TAG_COMPOUND, []),
+        "PostProcessing": nbt.List(nbt.TAG_LIST, []),
+        "isLightOn": nbt.Byte(1 if light else 0),
+        "LastUpdate": nbt.Long(0),
+        "InhabitedTime": nbt.Long(0),
+    }
+    return zlib.compress(nbt.build_root(root, ""), 6)
+
+
+def _read(root_dir: str, x: int, z: int):
+    """从临时世界读回区块 NBT"""
+    import pathlib
+    region = pathlib.Path(root_dir) / "region"
+    files = list(region.glob("r.*.mca"))
+    if not files:
+        return None
+    data = files[0].read_bytes()
+    import struct
+    rx, rz = x >> 5, z >> 5
+    # 只有一个区域文件，直接按索引找
+    index = (x & 31) + (z & 31) * 32
+    loc = struct.unpack(">I", data[index * 4:index * 4 + 4])[0]
+    if not loc:
+        return None
+    off = (loc >> 8) * 4096
+    ln = struct.unpack(">I", data[off:off + 4])[0]
+    root, _ = nbt.parse_named_tag(zlib.decompress(data[off + 5:off + 4 + ln]), 0)
+    return root
+
+
+# --------------------------------------------------------------------------
+# 1. 完成度计算
+# --------------------------------------------------------------------------
+def test_completeness():
+    print("\n== 1. _chunk_completeness 计算 ==")
+
+    def sec(blocks: int, lit: bool) -> ChunkSection:
+        s = ChunkSection(
+            block_count=blocks, fluid_count=0,
+            block_states=[], biomes=[],
+        )
+        if lit:
+            s.sky_light = bytes(2048)
+        return s
+
+    def parsed(sections, bes=0, hms=0) -> ParsedChunk:
+        return ParsedChunk(
+            x=0, z=0,
+            heightmaps={f"H{i}": [] for i in range(hms)},
+            sections=sections,
+            block_entities=[{"x": 0, "y": 0, "z": 0} for _ in range(bes)],
+        )
+
+    empty = _chunk_completeness(parsed([sec(-1, False)] * 4))
+    one = _chunk_completeness(parsed([sec(100, False)] + [sec(-1, False)] * 3))
+    one_lit = _chunk_completeness(parsed([sec(100, True)] + [sec(-1, False)] * 3))
+    four = _chunk_completeness(parsed([sec(100, True)] * 4))
+
+    check("空区块分数为 0", empty == 0, f"{empty}")
+    check("有非空节 -> 分数上升", one > empty, f"{one} > {empty}")
+    check("有光照 -> 分数上升", one_lit > one, f"{one_lit} > {one}")
+    check("节更多 -> 分数更高", four > one_lit, f"{four} > {one_lit}")
+    check("方块实体计入分数",
+          _chunk_completeness(parsed([sec(100, True)], bes=5))
+          > _chunk_completeness(parsed([sec(100, True)], bes=0)))
+    check("高度图计入分数",
+          _chunk_completeness(parsed([sec(100, True)], hms=2))
+          > _chunk_completeness(parsed([sec(100, True)], hms=0)))
+
+
+# --------------------------------------------------------------------------
+# 2. 去重行为（核心回归）
+# --------------------------------------------------------------------------
+async def test_dedup():
+    print("\n== 2. 去重：只允许更高完成度覆盖 ==")
+    root_dir = tempfile.mkdtemp(prefix="dedup_")
+    ex = ChunkExtractor(root_dir)
+
+    # 场景 1：先残缺、后完整 -> 应保留完整
+    await ex.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 1, False), completeness=1000))
+    await ex.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 4, True), completeness=4100))
+    r = _read(root_dir, 0, 0)
+    check("先残缺后完整 -> 保留完整版本",
+          r is not None and len(r["sections"]) == 4,
+          f"{len(r['sections']) if r else 'None'}")
+    check("先残缺后完整 -> 光照保留",
+          r is not None and "SkyLight" in r["sections"][0])
+
+    # 场景 2：先完整、后残缺 -> 应忽略残缺
+    await ex.save_chunk(ChunkData(1, 0, make_chunk(1, 0, 4, True), completeness=4100))
+    await ex.save_chunk(ChunkData(1, 0, make_chunk(1, 0, 1, False), completeness=1000))
+    r = _read(root_dir, 1, 0)
+    check("先完整后残缺 -> 忽略残缺版本",
+          r is not None and len(r["sections"]) == 4,
+          f"{len(r['sections']) if r else 'None'}")
+
+    # 场景 3：完全重复 -> 只写一次
+    before = ex.stats["chunks_saved"]
+    await ex.save_chunk(ChunkData(2, 0, make_chunk(2, 0, 4, True), completeness=4100))
+    await ex.save_chunk(ChunkData(2, 0, make_chunk(2, 0, 4, True), completeness=4100))
+    check("完全重复 -> 只写一次", ex.stats["chunks_saved"] - before == 1,
+          f"{ex.stats['chunks_saved'] - before}")
+
+    # 场景 4：老式三元组（无 completeness）仍可用
+    ok = await ex.save_chunk((3, 0, make_chunk(3, 0, 2, False)))
+    check("三元组元数据仍可写入", ok)
+    ok2 = await ex.save_chunk((3, 0, make_chunk(3, 0, 2, False)))
+    check("三元组重复写入被跳过", ok2)
+
+    # 场景 5：分数提升应同步记录
+    key = (0, 4, 0)
+    await ex.save_chunk(ChunkData(4, 0, make_chunk(4, 0, 1, False), completeness=1000))
+    check("分数已记录", ex._saved_scores.get(key) == 1000,
+          f"{ex._saved_scores.get(key)}")
+    await ex.save_chunk(ChunkData(4, 0, make_chunk(4, 0, 3, True), completeness=3100))
+    check("分数被提升", ex._saved_scores.get(key) == 3100,
+          f"{ex._saved_scores.get(key)}")
+
+    await ex.shutdown()
+
+
+# --------------------------------------------------------------------------
+# 3. 内存上限仍然生效
+# --------------------------------------------------------------------------
+async def test_memory_cap():
+    print("\n== 3. 去重表内存上限 ==")
+    root_dir = tempfile.mkdtemp(prefix="cap_")
+    ex = ChunkExtractor(root_dir)
+    # 直接调用 _track_key 验证 FIFO 淘汰（避免真的写盘）
+    from core.chunk_extractor import MAX_TRACKED_CHUNKS
+    for i in range(MAX_TRACKED_CHUNKS + 10):
+        ex._track_key((0, i, 0), 1000)
+    check(f"键数不超过上限 {MAX_TRACKED_CHUNKS}",
+          len(ex._saved_keys) <= MAX_TRACKED_CHUNKS,
+          f"{len(ex._saved_keys)}")
+    check("分数表同步淘汰",
+          len(ex._saved_scores) <= MAX_TRACKED_CHUNKS,
+          f"{len(ex._saved_scores)}")
+    check("最旧的键已被淘汰", (0, 0, 0) not in ex._saved_keys)
+    await ex.shutdown()
+
+
+def main():
+    print("=" * 72)
+    print("  区块去重「完成度」回归测试")
+    print("=" * 72)
+    test_completeness()
+    asyncio.run(test_dedup())
+    asyncio.run(test_memory_cap())
+    print("\n" + "=" * 72)
+    print(f"  结果: {PASS} 通过, {FAIL} 失败")
+    print("=" * 72)
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
