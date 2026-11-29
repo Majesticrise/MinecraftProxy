@@ -881,8 +881,3 @@ def _block_state_at(root: dict, x: int, y: int, z: int) -> tuple[str | None, dic
     except Exception:
         return None, None
     return None, None
-
-
-def _block_name_at(root: dict, x: int, y: int, z: int) -> str | None:
-    """兼容入口：只取方块名（调色板 + 位打包还原）"""
-    return _block_state_at(root, x, y, z)[0]

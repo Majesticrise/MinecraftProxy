@@ -635,15 +635,6 @@ LEGACY_SECTION_COUNT = 16
 LEGACY_BIOME_COUNT = 256
 
 
-def _unpack_nibbles(raw: bytes, count: int) -> list[int]:
-    """把半字节数组展开为每项 4 位的列表（偶数索引在低 4 位）"""
-    out: list[int] = []
-    for byte in raw:
-        out.append(byte & 0x0F)
-        out.append((byte >> 4) & 0x0F)
-    return out[:count]
-
-
 def parse_legacy_chunk_data_packet(
     payload: bytes,
     registry: Any = None,

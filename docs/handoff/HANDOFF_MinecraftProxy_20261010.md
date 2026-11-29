@@ -1,10 +1,90 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-10-24（对应版本 2.5.0：新增镜像模式 + mc-mirror-agent）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-11-29（对应版本 2.5.0）**，与当前代码一致。
+>
+> **自 2026-11-29 起的修订（第九～十一轮：修复 1.18–1.21.4 整段区块丢失 + 补齐 26.x）**：
+>
+> **一、1.18 – 1.21.4 整段此前实际无法抓取区块**（README 标注 ✅ 与实测不符）。
+> 根因是 **4 处随版本变化的编码细节未按协议号区分**，任一处处理错都会让
+> **整块区块解析失败**（`parse_*` 返回 `None`，静默丢区块）：
+>
+> | 版本 | 协议 | 光照前 `trustEdges` | 高度图 NBT | 方块实体 NBT |
+> |---|---|---|---|---|
+> | 1.16 / 1.17 | 735 – 756 | 无 | 具名 | **纯具名 `nbt[]`（无位置前缀）** |
+> | 1.18 – 1.19.4 | 757 – 762 | **有** | 具名 | 具名 |
+> | 1.20 | 763 | 无 | 具名 | 具名 |
+> | 1.20.2 – 1.21.4 | 764 – 769 | 无 | **匿名** | **匿名** |
+>
+> - 「具名」= `type + name + value`；「匿名」= `type + value`（无名字）。
+>   权威数据源：`prismarine-nbt/nbt.json`（`optionalNbt`→具名，`anonOptionalNbt`→匿名）
+>   与各版本 `protocol.json` 的 `packet_map_chunk` / `packet_tile_entity_data` 字段表。
+> - **`trustEdges` 只存在于 757–762**（1.20 已移除）。漏读该 `Bool` 会让
+>   光照段整体错位 1 字节。区块包与 `Update Light` 包**都**有该字段。
+> - **1.16/1.17 的 `blockEntities` 是 `nbt[]varint`**——每个元素就是一个完整
+>   具名 NBT（自带 `id`/`x`/`y`/`z`），**没有** 1.18+ 的 `packed_xz + y + type` 前缀。
+> - 新增单一真相源常量（测试直接断言，防将来漂移）：
+>   `TRUST_EDGES_MAX_PROTOCOL = 762`、`HEIGHTMAP_ANON_MIN_PROTOCOL = 764`、
+>   `BLOCK_ENTITY_ANON_MIN_PROTOCOL = 764`
+> - **删除不可靠的「失败回退另一族」逻辑**：原 `_read_block_entity_nbt` 的
+>   `try 主路径 / except 回退` 实际无效——具名 NBT 用匿名解析器会「成功」
+>   解析出空字典（只吃掉 2 字节头），**不抛异常**，回退分支永不触发，
+>   结果是静默丢数据 + 后续字节错位。现改为按协议号显式选族。
+> - **高度图枚举改为 0 基**（1.21.5+ 的 Prefixed Array 是 0 基）：
+>   `0=WORLD_SURFACE_WG, 1=WORLD_SURFACE, 2=OCEAN_FLOOR_WG, 3=OCEAN_FLOOR,
+>   4=MOTION_BLOCKING, 5=MOTION_BLOCKING_NO_LEAVES`。旧表是 1 基，会把
+>   `type=0` 变成 `TYPE_0`、把 `type=2` 错标成 `WORLD_SURFACE_WG`。
+>   （1/3/4/5 两套表恰好一致，所以真实固件只含 1 和 4，测不出这个错误）
+> - 回归测试：新增 `tests/version_encoding_test.py`（41 断言）。
+>   ⚠️ 同时修正了 3 处**按错误布局构造的测试固件**
+>   （`multiversion_test.build_1_18_chunk` 补 `trustEdges`；
+>   `e2e_test` 协议 777 的方块实体改用匿名 NBT）——它们恰好掩盖了上述缺陷。
+>
+> **二、`find_local_fallback` 按协议号就近选择本地方块表（真实 bug）**：
+> 原实现 `sorted(glob("blocks_*.json"))[0]` **永远选中 `blocks_760.json`（1.19.2）**。
+> 773/774 是 1.21.9+，中间隔着十几次方块增删，状态 ID 早已错位，
+> 会把地形映射成**完全错误的方块**（比退化成空气更难察觉）。
+> 现改为「协议号距离最近、距离相同取更高版本」：
+> 774→`blocks_773`、775/776→`blocks_777`、47→`blocks_47`。
+>
+> **三、补齐 26.x（协议 775 / 776）的四处配置**（此前完全缺失，
+> 导致**即使在线也下载不到数据**）：
+>
+> | 协议 | 版本 | DataVersion | 方块表 / protocol.json 目录 |
+> |---|---|---|---|
+> | 774 | 1.21.11 | 4671 | `1.21.11` |
+> | 775 | 26.1 / 26.1.1 / 26.1.2 | 4786 | `26.1` |
+> | 776 | 26.2 | 4903 | `26.1` |
+> | 777 | 26.3 | 5023 | `26.1` |
+>
+> - DataVersion 来源：PrismarineJS `data/pc/common/protocolVersions.json`（权威）
+> - PrismarineJS **只有 `26.1` 目录**（`26.1.1`/`26.1.2`/`26.2`/`26.3` 均 404），
+>   故 775/776/777 共用 `26.1` 的方块表与 `protocol.json`
+> - 同时修正 `PROTOCOL_JSON_DIRS[316]`：`"1.11.2"`（实测 404）→ `"1.11"`
+>
+> **四、模组方块（注册表未收录 ID）的降级与告警**：
+> - 默认原版注册表下，模组方块 ID 越界 → 降级为 `minecraft:air`
+>   （世界仍可加载，不会产生损坏文件）
+> - 新增 `BlockStateRegistry.note_unknown()` / `unknown_summary()` / `is_modded`；
+>   会话结束时（`ProtocolParser.finalize_captures`）**汇总告警一次**，不刷屏
+>   （样本上限 64）。已是模组注册表时不再提示 `--block-map`
+> - 想保留模组方块名与属性，用 `--block-map <该整合包的 blocks.json>`
+> - 回归测试：新增 `tests/registry_fallback_test.py`（47 断言）
+>
+> **五、死代码清理（第十一轮）**：删除 `PacketDirection`（protocol.py）、
+> `_unpack_nibbles`（chunk_format.py）、`_block_name_at`（chunk_extractor.py）。
+> 保留的「零引用」符号**不是**死代码：`_on_*` 全是
+> `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
+> `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
+>
+> **六、发布前自检（第十一轮）**：18 套件 **923 断言**全通过；
+> mypy **23 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
+> **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
+>
+> ---
 >
 > 自 2026-10-24 起的修订（文档与代码重新对齐）：
 > - **新增 `core/protocol_json.py`：Prismarine protocol.json 的运行时解析**（两大能力）：
->   - **精确 ID 表生成**：内置表缺失的版本（33 个正式版有数据目录）握手时自动
+>   - **精确 ID 表生成**：内置表缺失的版本（36 个正式版有数据目录）握手时自动
 >     下载并生成「包名→ID」表合并进 resolver，包识别从结构探测升级为精确匹配；
 >     别名表把 prismarine 名（map_chunk/block_place/named_entity_spawn…）映射到
 >     本项目包名。**注意 26.1=协议 775 不是 777**，777（26.3）无数据目录，
@@ -133,7 +213,7 @@
 >
 > **支持的版本与服务端请以 [`README.md`](../../README.md) 的「支持的版本与服务端」一节为准。**
 
-> 对接文档 · 标准版 · 初版 2026-10-10 22:50 · 更新 2026-10-24
+> 对接文档 · 标准版 · 初版 2026-10-10 22:50 · 更新 2026-11-29
 
 ---
 
@@ -143,9 +223,10 @@
 |---|---|
 | **项目名称** | MinecraftProxy（独立程序，内部模块在 `core/`） |
 | **版本** | 2.5.0 |
-| **开发时间** | 2026-10-10 20:58 ~ 2026-10-11 |
+| **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
+| **当前状态** | ✅ 已通过发布前自检（18 套件 923 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -202,12 +283,12 @@ Python >= 3.10          # 实测 3.11.2
 ```
 MinecraftProxy/
 ├── main.py                      # [新增] 程序入口（直接运行，含命令行）
-├── run_tests.py                 # [新增] 统一测试入口（15 套件）
+├── run_tests.py                 # [新增] 统一测试入口（18 套件）
 ├── pyproject.toml               # [新增] 仅 mypy / ruff 配置（无打包配置）
 ├── README.md                    # [新增] 使用说明
 ├── .gitignore                   # [新增] 忽略产物与数据表缓存
 ├── core/                        # [新增] 程序内部模块（非对外库）
-│   ├── __init__.py              # 仅存放 __version__（2.4.0）
+│   ├── __init__.py              # 仅存放 __version__（2.5.0）
 │   ├── proxy.py                 # TCP 转发 + 会话生命周期
 │   ├── mirror.py                # [新增] 镜像模式服务端（agent 的明文帧 → 状态机）
 │   ├── protocol_json.py         # [新增] protocol.json 运行时解析（精确表 + 类型求值器）
@@ -216,10 +297,10 @@ MinecraftProxy/
 │   ├── entities.py              # [新增] 实体快照状态机 + entities 区域写入
 │   ├── data_tables.py           # [新增] 物品/实体 id->名称（PrismarineJS）
 │   ├── protocol.py              # 状态机 + 区块/注册表/维度处理
-│   ├── packet_ids.py            # 版本自适应包 ID 解析（含 773 / 777 精确表）
-│   ├── chunk_format.py          # 区块包 → Anvil NBT（含自适应 section 布局）
+│   ├── packet_ids.py            # 版本自适应包 ID 解析（含 47/754/758/773/777 精确表）
+│   ├── chunk_format.py          # 区块包 → Anvil NBT（含自适应 section 布局 + 版本编码边界）
 │   ├── chunk_extractor.py       # .mca 区域文件写入
-│   ├── block_registry.py        # 方块状态 ID → 方块名
+│   ├── block_registry.py        # 方块状态 ID → 方块名（含就近回退 + 模组方块告警）
 │   ├── biome_registry.py        # [新增] 生物群系 ID → 名称（数字表 / 网络注册表）
 │   ├── legacy_blocks.py         # [新增] 1.8 ~ 1.12.2 数字 (id, meta) → 现代方块名
 │   ├── level_dat.py             # level.dat 生成
@@ -227,10 +308,15 @@ MinecraftProxy/
 │   ├── datatypes.py             # 有界二进制读取器
 │   ├── varint.py                # VarInt / 帧切分
 │   ├── logger.py                # 日志
-│   └── data/                    # 方块数据表缓存（首次运行自动下载）
+│   └── data/                    # 数据表缓存（首次运行自动下载，blocks_*.json 已 gitignore）
+│       ├── blocks_760.json      # 586 KB（1.19.2）
+│       ├── blocks_766.json      # 519 KB（1.20.5）
 │       ├── blocks_770.json      # 542 KB（1.21.5）
 │       ├── blocks_773.json      # 585 KB（1.21.9）
-│       └── blocks_777.json      # 542 KB（26.3）
+│       ├── blocks_777.json      # 542 KB（26.x）
+│       ├── items_773.json       # 53 KB
+│       ├── entities_773.json    # 4 KB
+│       └── protocol_*.json      # 运行时精确表缓存（760 / 766）
 ├── agent/                       # [新增] mc-mirror-agent（正版服镜像模式 javaagent）
 │   ├── src/mcproxy/             # 616 行 Java：premain / ByteBuddy 插桩 /
 │   │                            # 管道抽头与锚点重定位 / 镜像客户端
@@ -238,32 +324,38 @@ MinecraftProxy/
 │   │                            # netty-compile.jar（仅编译期，不入 fat jar）
 │   ├── build.bat / build.sh     # 一键构建（产物 mc-mirror-agent.jar 已 gitignore）
 │   └── test/                    # TestHarness.java（netty 测试桩）+ run_smoke.py
-├── tests/                       # [新增] 测试套件（15 个脚本 + audit + 真实抓包固件）
+├── tests/                       # [新增] 测试套件（18 个脚本 + audit + 真实抓包固件）
 │   └── fixtures/                # [新增] 真实服务器抓包固件（ViaVersion 未翻译负载）
 ├── tools/
 │   └── precheck.py              # [新增] 目标服务器预检（协议号 / 可抓取性 / online-mode）
 └── docs/handoff/                # [新增] 本文档
 ```
 
-**关键文件说明**（行数为 2026-10-24 实测值）：
+**关键文件说明**（行数为 2026-11-29 实测值）：
 
 | 文件路径 | 改动类型 | 作用 | 行数 |
 |---|---|---|---|
-| `main.py` | 新增 | 程序入口 + 命令行（唯一入口） | 260 |
-| `core/chunk_format.py` | 新增 | 区块包解析 + Anvil NBT 构建 | 1655 |
-| `core/protocol.py` | 新增 | 协议状态机、区块分发、维度跟踪、注册表收集 | 881 |
-| `core/packet_ids.py` | 新增 | 版本自适应 ID 解析 | 772 |
-| `core/chunk_extractor.py` | 新增 | `.mca` 扇区分配与外置区块 | 615 |
-| `core/block_registry.py` | 新增 | 方块 ID→名称映射（决定世界可用性） | 504 |
-| `core/proxy.py` | 新增 | 字节透明转发 + 背压 | 489 |
-| `core/legacy_blocks.py` | 新增 | 1.8 数字方块 ID → 现代方块名 | 377 |
-| `core/biome_registry.py` | 新增 | 生物群系 ID→名称（旧版数字表 + 1.18+ 网络注册表） | 346 |
+| `main.py` | 新增 | 程序入口 + 命令行（唯一入口） | 368 |
+| `core/chunk_format.py` | 新增 | 区块包解析 + Anvil NBT 构建 | 1796 |
+| `core/protocol.py` | 新增 | 协议状态机、区块分发、维度跟踪、注册表收集 | 1231 |
+| `core/packet_ids.py` | 新增 | 版本自适应 ID 解析 | 1008 |
+| `core/chunk_extractor.py` | 新增 | `.mca` 扇区分配与外置区块 | 883 |
+| `core/block_registry.py` | 新增 | 方块 ID→名称映射（含就近回退 + 模组告警） | 618 |
+| `core/protocol_json.py` | 新增 | protocol.json 运行时解析（精确表 + 类型求值器） | 579 |
+| `core/proxy.py` | 新增 | 字节透明转发 + 背压 | 494 |
+| `core/legacy_blocks.py` | 新增 | 1.8 ~ 1.12.2 数字方块 ID → 现代方块名 | 419 |
 | `core/nbt.py` | 新增 | NBT 解析/序列化（含匿名标签） | 355 |
-| `core/level_dat.py` | 新增 | 生成可加载世界元数据 | 263 |
+| `core/biome_registry.py` | 新增 | 生物群系 ID→名称（旧版数字表 + 1.18+ 网络注册表） | 346 |
+| `core/entities.py` | 新增 | 实体快照状态机 + entities 区域写入 | 340 |
+| `core/containers.py` | 新增 | Window Items / Set Slot 解析 | 299 |
+| `core/mirror.py` | 新增 | 镜像模式服务端 | 296 |
+| `core/level_dat.py` | 新增 | 生成可加载世界元数据 | 270 |
 | `core/varint.py` | 修改 | VarInt 编解码 + 压缩帧切分（`read_packet`） | 213 |
 | `core/datatypes.py` | 新增 | 有界读取器（支撑结构探测） | 189 |
+| `core/maps.py` | 新增 | 地图画累积 | 174 |
+| `core/data_tables.py` | 新增 | 物品/实体 id→名称 | 126 |
 | `core/logger.py` | 修改 | 新增 `set_global_level()` | 71 |
-| `core/__init__.py` | 新增 | 仅存放 `__version__` | 11 |
+| `core/__init__.py` | 新增 | 仅存放 `__version__` | 10 |
 
 ---
 
@@ -300,20 +392,21 @@ resolver.set_protocol_version(773)
 print(resolver.id_for("PLAY", "CLIENTBOUND", "Chunk Data and Update Light"))  # 44 (0x2C)
 ```
 
-**精确 ID 表**：`VERSION_TABLES`（`core/packet_ids.py:73`）目前收录 **5 个协议**：
+**精确 ID 表**：`VERSION_TABLES`（`core/packet_ids.py:86`）目前收录 **5 个协议**：
 
 | 协议 | 行号 | 说明 |
 |---|---|---|
 | 47 | 内联 | 1.8.9（区块格式差异大，无法结构探测，必须有表）|
 | 754 | 内联 | 1.16.5 |
 | 758 | 内联 | 1.18.2 |
-| **773** | `:177` | **1.21.9 / 1.21.10**（数据源 PrismarineJS `pc/1.21.9/protocol.json`）|
-| 777 | `:437` | 26.3（数据源 minecraft.wiki 官方协议页）|
+| **773** | `:240` | **1.21.9 / 1.21.10**（数据源 PrismarineJS `pc/1.21.9/protocol.json`）|
+| 777 | `:500` | 26.3（数据源 minecraft.wiki 官方协议页）|
 
 > ⚠️ **773 与 777 的 ID 完全不同**（如 `map_chunk`：773 为 `0x2C`，777 为 `0x2E`）。
-> 其他协议版本自动回退到结构探测（见「自适应」一节）。
+> 其他协议版本优先用**运行时精确表**（`protocol_json.py`，36 个正式版有数据目录），
+> 拿不到时回退结构探测（见「自适应」一节）。
 
-**相关文件位置**：实现 `core/packet_ids.py:663`（类）、`:714`（`resolve`）；
+**相关文件位置**：实现 `core/packet_ids.py:877`（类）、`:950`（`resolve`）；
 测试 `tests/version_test.py`（10 项，验证协议 770/9999 纯探测）、
 `tests/realdata_test.py`（含 773 表逐项核对）
 
@@ -333,9 +426,21 @@ print(resolver.id_for("PLAY", "CLIENTBOUND", "Chunk Data and Update Light"))  # 
 | `has_fluid_count` | `bool` | ❌ | section 内是否有 `fluid_count` | 1.21.5+ 为 `True` |
 | `has_data_length` | `bool` | ❌ | 数据数组是否有 VarInt 长度前缀 | 1.21.5+ 已移除 |
 | `has_nbt_heightmaps` | `bool` | ❌ | 高度图是否为单个 NBT 复合标签 | 1.16–1.21.4 为 `True` |
-| `block_entity_anonymous` | `bool` | ❌ | 方块实体 NBT 是否匿名 | 1.18+ 为 `True` |
+| `block_entity_anonymous` | `bool` | ❌ | 方块实体 NBT 是否匿名 | **1.20.2+（764+）为 `True`**，1.16–1.20 为 `False` |
+| `heightmap_anonymous` | `bool` | ❌ | 高度图 NBT 是否匿名 | **1.20.2+（764+）为 `True`** |
+| `has_trust_edges` | `bool` | ❌ | 光照段前是否有 `trustEdges: Bool` | **仅 1.18–1.19.4（757–762）为 `True`** |
 
 > **参数仅作为「声明布局」**：实际解析时会自适应（见下文）。
+>
+> ⚠️ **三个「匿名/具名」与「trustEdges」参数必须按协议号传对**，否则整块
+> 区块解析失败（`parse_*` 返回 `None`，静默丢区块）。版本边界已提为常量：
+> ```python
+> TRUST_EDGES_MAX_PROTOCOL = 762          # 1.18–1.19.4 有 trustEdges
+> HEIGHTMAP_ANON_MIN_PROTOCOL = 764       # 1.20.2+ 高度图匿名
+> BLOCK_ENTITY_ANON_MIN_PROTOCOL = 764    # 1.20.2+ 方块实体匿名
+> ```
+> 日常调用应使用 `parse_caves_chunk_data_packet(..., protocol_version=N)`
+> 这类按版本自动选族的高层封装，而不是手工传这三个参数。
 
 **输出结果**（`build_chunk_nbt` 产出的 NBT 结构）：
 
@@ -720,11 +825,11 @@ pip install mypy ruff
 
 # 4. 可选：验证静态检查
 python -m mypy core main.py tools/precheck.py tests/realdata_test.py
-# 预期：Success: no issues found in 17 source files
+# 预期：Success: no issues found in 23 source files
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（16 套件 / 850 断言）
+python run_tests.py           # 预期：全部测试通过（18 套件 / 923 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -769,26 +874,28 @@ dir D:\worlds\prod
 
 ## 9. 测试说明
 
-**测试文件位置**：`tests/`（15 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
+**测试文件位置**：`tests/`（18 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
 
 ```
 tests/
 ├── selftest.py              343 行  # 单元测试（NBT / 区块 / ID / 区域写入）
 ├── misdetect_test.py         61 行  # 误判测试（防结构探测误识别）
-├── e2e_test.py              375 行  # 端到端（真实 TCP 回环）
+├── e2e_test.py              377 行  # 端到端（真实 TCP 回环）
 ├── version_test.py          248 行  # 版本自适应（无 ID 表纯探测）
 ├── edge_test.py             444 行  # 边界（直接调色板 / 光照 / TCP 分片 / 方块实体 NBT）
 ├── usability_test.py        373 行  # 导出世界可用性（核心验收）
-├── multiversion_test.py     844 行  # 多版本（1.8.9 / 1.9~1.12.2 / 1.16.5 / 1.17 / 1.18.2）
+├── multiversion_test.py     854 行  # 多版本（1.8.9 / 1.9~1.12.2 / 1.16.5 / 1.17 / 1.18.2）
 ├── version_dispatch_test.py  83 行  # 版本分派（家族 / 几何 / 维度）
 ├── robustness_test.py       612 行  # 健壮性（负数 VarInt / 落盘 / 内存 / 会话终止）
 ├── realdata_test.py         192 行  # 真实抓包回归（ViaVersion 未翻译负载）
 ├── biome_test.py            440 行  # 生物群系识别（旧版数字表 / 网络注册表 / 降采样）
 ├── onlinemode_test.py       149 行  # 正版服检测（Encryption Request / agent 安装提示）
 ├── mirror_test.py           214 行  # 镜像模式（协议 / 端到端 / STATUS 静默）
-├── extracapture_test.py     302 行  # 附加捕获（容器 / 地图 / 实体 / 出生点 / doctor）
+├── extracapture_test.py     306 行  # 附加捕获（容器 / 地图 / 实体 / 出生点 / doctor）
 ├── protosession_test.py     470 行  # 运行时协议数据（求值器 / Set Slot / 装备 / 双箱）
-├── spec_validator.py        528 行  # 独立规范校验（自写 NBT 读取器，对照真实世界）
+├── version_encoding_test.py 303 行  # 跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）
+├── registry_fallback_test.py 247 行 # 注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）
+├── spec_validator.py        529 行  # 独立规范校验（自写 NBT 读取器，对照真实世界）
 ├── audit.py                 157 行  # 能力边界审计（对照官方规范）
 └── fixtures/                        # 真实服务器抓包固件（.bin）
 ```
@@ -816,7 +923,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **850 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **923 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -826,7 +933,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `version_test.py` | 10 | ✅ 0 失败 |
 | `edge_test.py` | 34 | ✅ 0 失败 |
 | `usability_test.py` | 91 | ✅ 0 失败 |
-| `multiversion_test.py` | 87 | ✅ 0 失败 |
+| `multiversion_test.py` | 144 | ✅ 0 失败 |
 | `version_dispatch_test.py` | 20 | ✅ 0 失败 |
 | `robustness_test.py` | 70 | ✅ 0 失败 |
 | `realdata_test.py` | 56 | ✅ 0 失败 |
@@ -835,13 +942,16 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `mirror_test.py` | 11 | ✅ 0 失败 |
 | `extracapture_test.py` | 53 | ✅ 0 失败 |
 | `protosession_test.py` | 48 | ✅ 0 失败 |
+| `version_encoding_test.py` | 41 | ✅ 0 失败 |
+| `registry_fallback_test.py` | 47 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
+| **合计** | **923** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
 > （曾名 `你想要的/`，代码按两个候选名依次探测）。该目录体积大（含 54MB
 > paper jar），**已列入 `.gitignore` 不入库**；缺失时该套件打印「[跳过]」
-> 整体跳过（退出码 0），其余 11 个套件不受影响。
+> 整体跳过（退出码 0），其余套件不受影响。
 
 **关键测试用例说明**：
 
@@ -939,8 +1049,19 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | 在线模式服务器代理模式无法抓取（AES 加密） | 🔴 高 | 代理已能**检测并提示**；抓取走镜像模式（M1+M2 已完成并通过测试桩链路验证，M3 实机测试待做） | 见 §11 P0 |
 | 拿不到生物群系注册表时退化为 `minecraft:plains` | 🟢 低 | 无（地形方块正确，仅颜色不准） | 不修（无注册表时猜反而更错） |
 | 首次握手同步下载方块表阻塞 ~10s | 🟡 中 | 预下载或 `--block-map` | 未计划 |
-| `VERSION_TABLES` 仅 47 / 754 / 758 / 773 / 777 | 🟢 低 | 其他版本自动走结构探测（已验证可用） | 可按需补充 |
+| `VERSION_TABLES` 仅 47 / 754 / 758 / 773 / 777 | 🟢 低 | 其他版本走运行时精确表（36 个正式版有数据目录）→ 结构探测 | 可按需补充 |
+| 模组方块（注册表未收录 ID）降级为空气 | 🟡 中 | 会话结束时汇总告警；用 `--block-map` 指定模组注册表可完整保留 | 不修（协议限制：客户端也需装模组） |
+| 1.13 – 1.15.2（393 – 578）无区块解析器 | 🟡 中 | 转发不受影响，仅无区块输出 | 见 §11 |
 
+> ✅ 已修复（2026-11-29，**第九～十轮**）：**1.18 – 1.21.4 整段区块全部丢失**——
+> 根因是 4 处版本相关编码未区分（`trustEdges` 757–762 / 高度图 NBT 764 起匿名 /
+> 方块实体 NBT 764 起匿名 / 1.16–1.17 的 `blockEntities` 是纯具名 NBT 数组）。
+> 同时修正高度图枚举为 0 基；删除不可靠的「失败回退另一族」逻辑
+> （具名 NBT 用匿名解析器会静默读出 `{}` 而不抛异常，回退永不触发）。
+> ✅ 已修复（2026-11-29，**第十轮**）：`find_local_fallback` 按字典序取第一个
+> → 永远选中 `blocks_760.json`（1.19.2），导致 773+ 的状态 ID 全部错位。
+> 现按协议号就近选择。同时补齐 26.x（775/776）四处配置与
+> `PROTOCOL_JSON_DIRS[316]` 的 404 目录。新增模组方块降级告警。
 > ✅ 已修复（2026-10-11）：ViaVersion 未翻译负载导致的区块全部解析失败；
 > 客户端退出后会话不结束（继续刷包 60+ 秒）；区块探测失败被永久固化；
 > 光照数组漏读 VarInt 长度前缀；方块实体 NBT 匿名/具名混淆。
@@ -950,10 +1071,22 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 > `spec_validator` 的 104 项断言被**静默跳过**（目录改名后无人更新代码里的
 > 路径）。现按两个候选路径探测，恢复运行且全部通过。
 
-### 死代码清理记录（2026-10-24 梳理并删除）
+### 死代码清理记录
 
-以下 7 处「已定义未使用」的代码已删除，删除后 12 套件 665 断言、
-ruff、mypy 全部复验通过：
+**2026-11-29（第十一轮，删除后 18 套件 923 断言、ruff、mypy 全部复验通过）**：
+
+| 已删除 | 位置（删除前） | 说明 |
+|---|---|---|
+| `PacketDirection` 枚举 | `core/protocol.py` | 无引用；实际用 `packet_ids` 的 `DIR_*` 字符串常量 |
+| `_unpack_nibbles()` | `core/chunk_format.py` | 无调用方（1.8 光照直接按 2048 字节透传） |
+| `_block_name_at()` | `core/chunk_extractor.py` | 「兼容入口」，实际全用 `_block_state_at` |
+
+> **保留的「零引用」符号不是死代码**：`_on_*` 系列全是
+> `getattr(self, _handler_name(name))` 动态分派（`protocol.py:291`）；
+> `nbt.list_of` / `logger.get_logger` / `nbt.try_parse_named_tag` /
+> `PacketTypeEvaluator.for_serverbound` 是通用工具函数，保留供扩展。
+
+**2026-10-24（梳理并删除 7 处）**，删除后 12 套件 665 断言、ruff、mypy 全部复验通过：
 
 | 已删除 | 位置（删除前） | 说明 |
 |---|---|---|
@@ -967,7 +1100,7 @@ ruff、mypy 全部复验通过：
 
 ### 性能瓶颈说明
 
-- **瓶颈位置**：`core/block_registry.py:263`（`name_for`）与 `core/chunk_format.py:1253`（`build_chunk_nbt`）
+- **瓶颈位置**：`core/block_registry.py:313`（`name_for`）与 `core/chunk_format.py:1660`（`build_chunk_nbt`）
 - **表现**：每个区块最多 24 节 × 4096 方块 = 98304 次状态查询。实测单区块构建 NBT 5362 字节，压缩后 428 字节；`name_for` 有 20 万条 LRU 缓存，命中后为字典查找。
 - **优化建议**：如需更高吞吐，可将 `build_chunk_nbt` 放入 `asyncio.to_thread` 以释放事件循环（当前为同步调用，会短暂阻塞转发）。
 
@@ -1040,9 +1173,21 @@ ruff、mypy 全部复验通过：
     无差异）；玩家登录后 34 秒的大厅连接未产生镜像会话（疑似 limbo 未切换，
     待下次观察）；debug 下「无处理器」日志较吵（可后续降噪）。
 - [x] **生物群系注册表解析** — 已于 2.4.0 完成（1.8/1.16 数字表、Registry Codec、Registry Data 三路识别），不再是待办
+- [x] **1.18 – 1.21.4 区块解析** — 已于 2026-11-29 修复（4 处版本编码边界：
+      `trustEdges` / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 1.16–1.17 纯 NBT 数组）
+- [x] **26.x（775/776）支持** — 已于 2026-11-29 补齐（版本名 / 方块目录 /
+      DataVersion / protocol.json）；PrismarineJS 只有 `26.1` 目录，故共用
+- [x] **本地方块表回退** — 已于 2026-11-29 改为按协议号就近选择（原字典序会选到 1.19.2 数据）
 - [ ] **方块表下载改为异步**（避免握手阻塞 10 秒）— 优先级：P1
-- [ ] **补充 759–772 / 774 的精确 ID 表**（目前内置 47 / 754 / 758 / 773 / 777）— 优先级：P2
+- [ ] **补充 759–772 / 774–776 的内置精确 ID 表**（目前内置 47 / 754 / 758 / 773 / 777；
+      其余版本靠运行时精确表，需联网首次下载）— 优先级：P2
 - [ ] **`build_chunk_nbt` 移入线程池**（释放事件循环）— 优先级：P2
+- [ ] **1.13 – 1.15.2（393 – 578）区块解析器** — 优先级：P2
+      （「直接数组 + 平铺数据」过渡格式；转发不受影响，仅无区块输出）
+- [ ] **模组方块 ID 落在原版范围内的误映射检测** — 优先级：P3
+      当前仅对「越界 ID」告警；若模组 ID 恰好落在原版区间，会静默映射成
+      错误的原版方块（比变空气更难察觉）。可考虑与 `Registry Data` 的方块
+      注册表交叉校验
 
 ### 可扩展的功能点
 
@@ -1053,17 +1198,19 @@ ruff、mypy 全部复验通过：
 
 ### 代码重构建议
 
-- **`protocol.py` 已达 881 行**：建议拆分为 `handlers/` 子包（login/config/play 分组），收益是可读性提升，便于按状态定位处理器。
-- **`chunk_format.py` 达 1655 行**（新增 mid 家族后）：建议把「解析」与「NBT 构建」分成两个模块，收益是职责单一，测试更聚焦。
+- **`protocol.py` 已达 1231 行**：建议拆分为 `handlers/` 子包（login/config/play 分组），收益是可读性提升，便于按状态定位处理器。
+- **`chunk_format.py` 达 1796 行**（新增 mid 家族与版本编码边界后）：建议把「解析」与「NBT 构建」分成两个模块，收益是职责单一，测试更聚焦。
 
 ### 技术债务
 
 | 债务描述 | 产生原因 | 影响 | 建议处理方式 |
 |---|---|---|---|
-| `VERSION_TABLES` 仅 5 个协议 | 手工录入，成本高 | 其他版本依赖结构探测（可用但需首包命中） | 从服务端数据生成器批量产出 |
+| `VERSION_TABLES` 仅 5 个协议 | 手工录入，成本高 | 其他版本依赖运行时精确表（需联网首次下载）→ 结构探测 | 从服务端数据生成器批量产出 |
 | 生物群系占位 | 注册表仅在运行时同步且未解析 | 生物群系颜色/生成不准 | 解析 `Registry Data` 的 `minecraft:worldgen/biome` |
 | 结构探测依赖「首包形状」 | 无版本表时的兜底策略 | 极端情况下自定义包可能被误判 | 增加更多探测器 + 白名单校验 |
 | 测试脚本各自带 `sys.path` 引导 | 为支持从任意 cwd 直接运行 | 有重复样板 | 改用 `conftest.py`（若迁移到 pytest） |
+| **版本编码边界靠常量+注释维护** | 区块/NBT 编码族随版本变化，无官方统一表 | 新版本可能再变（如未来又加字段） | 已提为 `TRUST_EDGES_MAX_PROTOCOL` 等常量并有 41 断言守护；新版本发布时须逐版本核对 `protocol.json` |
+| **26.x 共用 `26.1` 数据** | PrismarineJS 尚无 `26.1.1`/`26.2`/`26.3` 目录 | 若这些版本增删方块，ID 会轻微错位 | 上游更新后补齐；用户可用 `--block-map` 覆盖 |
 
 ---
 
@@ -1075,11 +1222,12 @@ ruff、mypy 全部复验通过：
 - [ ] **依赖安装成功** — `pip install mypy ruff` 无错误（运行时零依赖）
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
-- [ ] **接口可访问** — 运行 `python main.py --help`，确认 9 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（16 套件 / 850 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
-- [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/realdata_test.py` → `Success: no issues found in 17 source files`；`python -m ruff check .` → `All checks passed!`
-- [ ] **文档已阅读理解** — 重点理解第 10 节的 9 个坑点
-- [ ] **已知问题已知晓** — 特别是「在线模式不可用」与「ViaVersion 不翻译区块负载」
+- [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（18 套件 / 923 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
+- [ ] **文档已阅读理解** — 重点理解第 10 节的坑点
+- [ ] **已知问题已知晓** — 特别是「在线模式不可用」「ViaVersion 不翻译区块负载」
+      「1.13–1.15.2 无区块解析器」「模组方块需 `--block-map`」
 
 **端到端可运行示例（复制即用）**：
 
@@ -1137,7 +1285,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 
 - 负责人：GitHub Copilot（DeepSeek V4.1 Flash）
 - 联系方式：VS Code Copilot Chat
-- 代码仓库：本地路径 `d:\yx\attack\mcserverfinder\MinecraftProxy`（**非 git 仓库**，无 remote）
+- 代码仓库：`d:\yx\attack\mcserverfinder\MinecraftProxy`（git 仓库，`main` 分支，有 `origin` remote）
 - 关键版本：`MinecraftProxy 2.5.0`（`core/__init__.py:10`）
 - 相关文档：
   - `README.md` — 使用说明与特性表
@@ -1151,10 +1299,13 @@ level.dat 字段数: 23 | 世界名: e2e_world
 
 - [x] 所有代码示例可直接运行（已实测：`parse_chunk_data_packet` 返回 `x/z = (7, -3)`，NBT 5362 字节 / 压缩 428 字节）
 - [x] 无「待填写」「TODO」「参考 XX」等推卸话术
-- [x] 版本号明确（`MinecraftProxy 2.3.0`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
+- [x] 版本号明确（`MinecraftProxy 2.5.0`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
-- [x] 行号引用已按 2026-10-11 代码重新核对
+- [x] 行号引用已按 2026-11-29 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1231 行）
+- [x] 测试与静态检查数字已按 2026-11-29 实测更新（18 套件 / 923 断言 / mypy 23 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）
 - [x] 包含端到端可运行示例（第 12 节，含预期输出）
+- [x] **版本编码边界表**（第 10 节前的头部修订说明）已逐版本用 PrismarineJS
+      `protocol.json` + `prismarine-nbt/nbt.json` 核实，可作实现依据

@@ -125,12 +125,6 @@ class ConnectionState(Enum):
     PLAY = 4
 
 
-class PacketDirection(Enum):
-    """数据包方向"""
-    CLIENTBOUND = 0  # 服务器 -> 客户端
-    SERVERBOUND = 1  # 客户端 -> 服务器
-
-
 @dataclass
 class ChunkData:
     """区块数据（data 为 zlib 压缩后的 Anvil 区块 NBT）"""
