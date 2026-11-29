@@ -785,6 +785,7 @@ class ProtocolParser:
                 payload,
                 section_count=self.section_count,
                 min_section_y=self.min_section_y,
+                protocol_version=self.protocol_version,
             )
         return parse_chunk_data_packet(
             payload,
@@ -914,7 +915,8 @@ class ProtocolParser:
             pass
 
     def _on_block_entity_data(self, payload: bytes) -> None:
-        entity = parse_block_entity_data_packet(payload)
+        entity = parse_block_entity_data_packet(
+            payload, protocol_version=self.protocol_version)
         if entity is None:
             return
         key = (entity["chunk_x"], entity["chunk_z"])
@@ -1013,9 +1015,13 @@ class ProtocolParser:
     _on_open_screen = _on_open_window
 
     def _emit_container_items(self, window_id: int) -> None:
-        """把窗口会话里的当前物品合并进方块实体（Window Items / 关窗时调用）"""
+        """把窗口会话里的当前物品合并进方块实体（Set Slot 更新 / 关窗时调用）。
+
+        注意 items 为空也要合并——玩家清空容器时需要把 `Items: []`
+        写进已存在的方块实体，否则导出的世界会留着已被拿走的物品。
+        """
         session = self._window_sessions.get(window_id)
-        if session is None or not session.get("items"):
+        if session is None:
             return
         pos = session.get("pos")
         if pos is None:
@@ -1024,7 +1030,7 @@ class ProtocolParser:
         if self.on_container_items is not None:
             try:
                 result = self.on_container_items(
-                    self.dimension_name, x, y, z, list(session["items"]))
+                    self.dimension_name, x, y, z, list(session.get("items") or []))
                 if asyncio.iscoroutine(result):
                     self._track(result)
             except Exception:
@@ -1038,12 +1044,16 @@ class ProtocolParser:
         if content is None:
             return
         pos = self._window_pos.get(content.window_id)
-        if pos is None or not content.items:
+        if pos is None:
             return
-        # 建立会话：Set Slot 在此基础上增量更新，关窗时再合并最终内容
+        # 空容器也要建会话：玩家之后放入物品的 Set Slot 依赖它
         self._window_sessions[content.window_id] = {
             "pos": pos, "items": content.items,
         }
+        if not content.items:
+            # 刚打开就是空的：不急着合并（不为空容器新建方块实体），
+            # 后续 Set Slot / 关窗时会带上真正的最终状态
+            return
         logger.debug(f"容器内容: ({pos[0]},{pos[1]},{pos[2]}) {len(content.items)} 组物品")
         self._emit_container_items(content.window_id)
 
@@ -1147,6 +1157,14 @@ class ProtocolParser:
         if self.player_pos is not None:
             extractor.spawn = (
                 int(self.player_pos[0]), int(self.player_pos[1]), int(self.player_pos[2]))
+
+        # 模组方块 / 注册表未收录 ID 汇总告警（只在会话结束时提示一次，避免刷屏）
+        try:
+            summary = self.registry.unknown_summary()
+        except Exception:
+            summary = None
+        if summary:
+            logger.warning(summary)
 
     # ------------------------------------------------------------ 区块输出
     def _emit_chunk(self, parsed: ParsedChunk) -> None:

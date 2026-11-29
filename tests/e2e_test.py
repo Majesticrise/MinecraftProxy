@@ -96,7 +96,8 @@ def build_chunk_payload(cx, cz, be=None):
         p += write_varint(1)
         p += bytes([(be[0] << 4) | be[1]]) + struct.pack(">h", be[2])
         p += write_varint(1)
-        p += nbt.build_root({"id": nbt.String("minecraft:chest")}, "")
+        # 协议 777 的 chunkBlockEntity.nbtData 是 anonOptionalNbt（**匿名**）
+        p += nbt.serialize_anonymous_tag({"id": nbt.String("minecraft:chest")})
     else:
         p += write_varint(0)
     p += write_varint(0) * 6
@@ -108,7 +109,8 @@ def build_block_entity_payload(x, y, z):
     return (
         struct.pack(">Q", pos)
         + write_varint(1)
-        + nbt.build_root({"id": nbt.String("minecraft:furnace")}, "")
+        # 协议 777 的 tile_entity_data.nbtData 是 anonOptionalNbt（**匿名**）
+        + nbt.serialize_anonymous_tag({"id": nbt.String("minecraft:furnace")})
     )
 
 

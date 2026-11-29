@@ -33,6 +33,8 @@ from .datatypes import PacketBuffer
 VERSION_SLOT_PRESENT_MIN = 755      # 1.17+：present bool 槽位
 VERSION_STATE_ID_MIN = 756          # 1.17.1+：Window Items 带 stateId
 VERSION_SET_SLOT_STATE_ID_MIN = 755  # 1.17+：Set Slot 带 stateId
+# 1.21.2+：窗口 id 从 UByte 变为 VarInt（值 <128 时编码相同）
+VERSION_WINDOW_ID_VARINT_MIN = 768
 
 # 「物品栏格子里有多少东西」超过这个就拒绝（防御异常数据）
 MAX_SLOTS = 512
@@ -63,7 +65,8 @@ def parse_window_items(
         content = _parse_window_items_evaluated(payload, item_names, evaluator)
         if content is not None:
             return content
-        return None
+        # 求值器失败（类型树偏差 / 模组服）：回退内置风格（766+ 组件格式
+        # 内置风格本就无解，自然返回 None，不影响正确性）
 
     if protocol_version is not None:
         styles = [_style_for(protocol_version)]
@@ -117,34 +120,39 @@ def parse_set_slot(
             value = evaluator.read_by_name(buf, "packet_set_slot")
             if not buf.at_end() or not isinstance(value, dict):
                 return None
+            slot_index = int(value.get("slot", -1))
+            if not (0 <= slot_index < MAX_SLOTS):
+                return None
             from .protocol_json import slot_to_item
             item = slot_to_item(value.get("item"), item_names)
             if item is None:
                 return None
-            return int(value.get("windowId", -1)), int(value.get("slot", -1)), item
+            return int(value.get("windowId", -1)), slot_index, item
         except Exception:
-            return None
+            pass
+        # 求值器失败：回退内置格式（见 parse_window_items）
 
     # 内置格式：UByte windowId, [VarInt stateId(1.17+)], Short slot, slot
     for with_state in _state_id_candidates(protocol_version):
-        if protocol_version is None:
-            style_candidates: list[str] = ["present", "classic", "legacy"]
-        else:
-            style_candidates = [_style_for(protocol_version)]
-        for style in style_candidates:
-            try:
-                buf = PacketBuffer(payload)
-                window_id = buf.read_ubyte()
-                if with_state:
-                    buf.read_varint()
-                slot_index = buf.read_short()
-                if not (0 <= slot_index < MAX_SLOTS):
+        for window_varint in _window_id_candidates(protocol_version):
+            if protocol_version is None:
+                style_candidates: list[str] = ["present", "classic", "legacy"]
+            else:
+                style_candidates = [_style_for(protocol_version)]
+            for style in style_candidates:
+                try:
+                    buf = PacketBuffer(payload)
+                    window_id = buf.read_varint() if window_varint else buf.read_ubyte()
+                    if with_state:
+                        buf.read_varint()
+                    slot_index = buf.read_short()
+                    if not (0 <= slot_index < MAX_SLOTS):
+                        continue
+                    item = _read_slot(buf, style, item_names)
+                    if item is not None and buf.at_end():
+                        return window_id, slot_index, item
+                except Exception:
                     continue
-                item = _read_slot(buf, style, item_names)
-                if item is not None and buf.at_end():
-                    return window_id, slot_index, item
-            except Exception:
-                continue
     return None
 
 
@@ -152,6 +160,15 @@ def _state_id_candidates(protocol_version: int | None) -> list[bool]:
     if protocol_version is None:
         return [False, True]
     if protocol_version >= VERSION_SET_SLOT_STATE_ID_MIN:
+        return [True]
+    return [False]
+
+
+def _window_id_candidates(protocol_version: int | None) -> list[bool]:
+    """windowId 的两种编码：UByte（≤1.21.1）与 VarInt（1.21.2+）"""
+    if protocol_version is None:
+        return [False, True]
+    if protocol_version >= VERSION_WINDOW_ID_VARINT_MIN:
         return [True]
     return [False]
 

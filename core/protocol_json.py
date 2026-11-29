@@ -43,7 +43,9 @@ PROTOCOL_JSON_DIRS: dict[int, str] = {
     109: "1.9.2",
     210: "1.10",
     315: "1.11",
-    316: "1.11.2",
+    # 316 = 1.11.1 / 1.11.2：PrismarineJS 没有 1.11.1 / 1.11.2 目录（实测 404），
+    # 但 1.11 目录存在且协议兼容（仅差一个次要版本），用它避免每次运行白跑一次 404
+    316: "1.11",
     335: "1.12",
     338: "1.12.1",
     340: "1.12.2",
@@ -72,6 +74,10 @@ PROTOCOL_JSON_DIRS: dict[int, str] = {
     772: "1.21.8",
     773: "1.21.9",
     774: "1.21.11",
+    # 26.x：PrismarineJS 只有 26.1 目录（26.1.1/26.1.2/26.2/26.3 均 404）。
+    # 用 26.1 的 protocol.json 生成运行时精确表 + 类型求值器，远好于纯结构探测。
+    775: "26.1",
+    776: "26.1",
 }
 
 
@@ -185,6 +191,13 @@ _PRISMARINE_ALIASES: dict[str, str] = {
     "use_item_on": "Use Item On",
     "set_player_position": "Set Player Position",
     "set_player_position_and_rotation": "Set Player Position and Rotation",
+    # 配置阶段（1.20.2+）：Registry Data 决定生物群系，
+    # Finish/Acknowledge Configuration 驱动状态机。注意部分版本目录把
+    # serverbound 的 acknowledge 也命名为 finish_configuration——两个处理器
+    # 都做 CONFIGURATION -> PLAY，别名映射后行为一致
+    "registry_data": "Registry Data",
+    "finish_configuration": "Finish Configuration",
+    "acknowledge_configuration": "Acknowledge Configuration",
 }
 
 

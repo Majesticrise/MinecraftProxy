@@ -26,14 +26,36 @@ from .legacy_blocks import legacy_state_id
 # --------------------------------------------------------------------------
 # 常量
 # --------------------------------------------------------------------------
+# 1.21.5+ 的高度图线上格式是「Prefixed Array of {type: VarInt, data: Long[]}」，
+# 其中 type 是 **0 基** 编号。数据源（两处一致）：
+#   * PrismarineJS pc/1.21.6+ protocol.json 的 mapper：
+#     0=world_surface_wg, 1=world_surface, 2=ocean_floor_wg, 3=ocean_floor,
+#     4=motion_blocking, 5=motion_blocking_no_leaves
+#   * minecraft.wiki《Chunk format》Heightmap 表：WORLD_SURFACE=1、
+#     MOTION_BLOCKING=4、MOTION_BLOCKING_NO_LEAVES=5（与 0 基一致）
+# ⚠️ 旧表是 1 基（1..6），会把 type=0 变成 "TYPE_0"、把 type=2 错标成
+#    WORLD_SURFACE_WG（实为 OCEAN_FLOOR_WG）。1/3/4/5 两套表恰好一致，
+#    所以真实固件（只含 1 和 4）测不出这个错误。
+# 注意：1.16~1.21.4 的高度图是 NBT，键名直接就是名称，不走本表。
 HEIGHTMAP_TYPES = {
+    0: "WORLD_SURFACE_WG",
     1: "WORLD_SURFACE",
-    2: "WORLD_SURFACE_WG",
+    2: "OCEAN_FLOOR_WG",
     3: "OCEAN_FLOOR",
     4: "MOTION_BLOCKING",
     5: "MOTION_BLOCKING_NO_LEAVES",
-    6: "OCEAN_FLOOR_WG",
 }
+
+# ---- 版本边界（逐版本用 PrismarineJS protocol.json 核实，2026-11-29）----
+# 1.18~1.19.4（757~762）：区块包与 Update Light 包在 4 个 bitset **之前**
+# 都有一个 `trustEdges: Bool`；1.20（763）起移除。
+TRUST_EDGES_MAX_PROTOCOL = 762
+# 高度图 NBT：1.16~1.20.1 是具名 `nbt`（type+name+value）；
+# 1.20.2（764）起改为匿名 `anonymousNbt`（type+value）。
+HEIGHTMAP_ANON_MIN_PROTOCOL = 764
+# 区块内方块实体 NBT：1.18~1.20（757~763）是具名 `optionalNbt`；
+# 1.20.2（764）起是匿名 `anonOptionalNbt`。
+BLOCK_ENTITY_ANON_MIN_PROTOCOL = 764
 
 # 默认世界高度（主世界 1.18+ = 24 节 / 384 格）
 DEFAULT_SECTIONS = 24
@@ -175,9 +197,17 @@ def _parse_heightmaps(buf: PacketBuffer) -> dict[str, list[int]]:
     return heightmaps
 
 
-def _parse_heightmaps_nbt(buf: PacketBuffer) -> dict[str, list[int]]:
-    """1.16 ~ 1.21.4：高度图是一个 NBT 复合标签（键名为类型名）"""
-    value, end = nbt.parse_named_tag(buf.data, buf.offset)
+def _parse_heightmaps_nbt(buf: PacketBuffer, anonymous: bool = False) -> dict[str, list[int]]:
+    """
+    1.16 ~ 1.21.4：高度图是一个 NBT 复合标签（键名为类型名）。
+
+    `anonymous` 决定 NBT 编码族（数据源 prismarine-nbt/nbt.json）：
+      * `nbt` = type + **name** + value（1.16 ~ 1.20.1，协议 ≤ 763）
+      * `anonymousNbt` = type + value（1.20.2+，协议 ≥ 764）
+    用错族会导致整包解析失败（1.20.2~1.21.4 区块全部丢失）。
+    """
+    parser = nbt.parse_anonymous_tag if anonymous else nbt.parse_named_tag
+    value, end = parser(buf.data, buf.offset)
     buf.offset = end
     if not isinstance(value, dict):
         return {}
@@ -234,32 +264,67 @@ def _parse_block_entities(buf: PacketBuffer, anonymous: bool = True) -> list[dic
     return entities
 
 
+def _parse_inline_nbt_block_entities(buf: PacketBuffer) -> list[dict[str, Any]]:
+    """
+    解析 1.16 / 1.17 区块包内的方块实体数组。
+
+    这两个版本的 `blockEntities` 类型是 `nbt[]varint`——**每个元素就是一个
+    完整的具名 NBT 复合标签**（自带 `id` / `x` / `y` / `z`），
+    **没有** 1.18+ 的 packed_xz / y / type 前缀。
+
+    数据源：PrismarineJS pc/1.16.2 与 pc/1.17.1 的 `packet_map_chunk`
+    → `blockEntities: array(countType=varint, type=nbt)`。
+    """
+    count = buf.read_varint()
+    if count < 0 or count > 4096:
+        raise ChunkFormatError(f"方块实体数量非法: {count}")
+    entities: list[dict[str, Any]] = []
+    for _ in range(count):
+        start = buf.offset
+        value, end = nbt.parse_named_tag(buf.data, start)
+        buf.offset = end
+        if not isinstance(value, dict):
+            raise ChunkFormatError("1.16 方块实体不是复合标签")
+        try:
+            x, y, z = int(value["x"]), int(value["y"]), int(value["z"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ChunkFormatError("1.16 方块实体缺少坐标") from exc
+        entities.append({
+            "x": x,
+            "y": y,
+            "z": z,
+            "type_id": -1,
+            "nbt": value,
+            "nbt_bytes": bytes(buf.data[start:end]),
+        })
+    return entities
+
+
 def _read_block_entity_nbt(buf: PacketBuffer, anonymous: bool = True) -> tuple[Any, int]:
     """
     读取方块实体的 NBT 数据。
 
-    线上协议中的 NBT **不是**磁盘那种具名格式，具体取决于版本
-    （数据来源 PrismarineJS pc/<ver>/proto.yml + prismarine-nbt/nbt.json）：
+    线上协议中的 NBT 编码族取决于版本（数据源 prismarine-nbt/nbt.json）：
+      * `nbt`         = type + **name** + value（具名）
+      * `anonymousNbt` = type + value（匿名）
 
-    * 1.16 / 1.17：`blockEntities: nbt[]varint`，`nbt` = `optionalNbt`
-      → 可选**具名**（首字节 0 表示不存在，否则 type + name + value）
-    * 1.18+：`blockEntities: chunkBlockEntity[]varint`，其中
-      `nbtData: anonOptionalNbt` → 可选**匿名**（首字节 0 表示不存在，
-      否则 type + value，**没有名字**）
+    对应关系（数据源 PrismarineJS pc/<ver>/proto.yml 的 chunkBlockEntity）：
+      * 1.16 / 1.17（735~756）：`blockEntities: nbt[]varint` → **具名**
+      * 1.18 ~ 1.20（757~763）：`nbtData: optionalNbt` → **具名**
+      * 1.20.2+（764+）：`nbtData: anonOptionalNbt` → **匿名**
 
-    参数 `anonymous` 用于区分这两族。为容错，主路径失败后会回退到另一种。
+    ⚠️ 这里**不能**「主路径失败再回退另一族」：具名 NBT 用匿名解析器读会
+    「成功」解析出空字典（只吃掉 2 字节的 type+name 头），不抛异常，
+    回退分支永远走不到，结果是静默丢数据 + 后续字节错位。
+    因此必须由调用方按协议号显式指定族。
     """
     start = buf.offset
     # 可选：首字节为 0（TAG_End）表示该方块实体无 NBT
     if start < len(buf.data) and buf.data[start] == nbt.TAG_END:
         return None, start + 1
 
-    primary = nbt.parse_anonymous_tag if anonymous else nbt.parse_named_tag
-    fallback = nbt.parse_named_tag if anonymous else nbt.parse_anonymous_tag
-    try:
-        return primary(buf.data, start)
-    except Exception:
-        return fallback(buf.data, start)
+    parser = nbt.parse_anonymous_tag if anonymous else nbt.parse_named_tag
+    return parser(buf.data, start)
 
 
 def _read_light_array(buf: PacketBuffer) -> bytes:
@@ -286,7 +351,18 @@ def _read_light_array(buf: PacketBuffer) -> bytes:
     return buf.read(LIGHT_ARRAY_SIZE)
 
 
-def _parse_light(buf: PacketBuffer) -> dict[str, Any]:
+def _parse_light(buf: PacketBuffer, has_trust_edges: bool = False) -> dict[str, Any]:
+    """
+    解析 Light Data 段。
+
+    `has_trust_edges`：1.18 ~ 1.19.4（协议 757~762）在 4 个 bitset **之前**
+    多一个 `trustEdges: Bool` 字段，1.20（763）起移除。
+    数据源：PrismarineJS 各版本 protocol.json 的 `packet_map_chunk` /
+    `packet_update_light` 字段列表。漏读该字节会让整段光照错位 1 字节。
+    """
+    if has_trust_edges:
+        buf.read_bool()  # trustEdges：仅客户端光照优化提示，无需保留
+
     sky_mask = buf.read_bitset()
     block_mask = buf.read_bitset()
     empty_sky_mask = buf.read_bitset()
@@ -450,6 +526,8 @@ def parse_chunk_data_packet(
     has_data_length: bool = False,
     has_nbt_heightmaps: bool = False,
     block_entity_anonymous: bool = True,
+    heightmap_anonymous: bool = False,
+    has_trust_edges: bool = False,
 ) -> ParsedChunk | None:
     """
     解析 Chunk Data and Update Light 包。
@@ -463,8 +541,12 @@ def parse_chunk_data_packet(
     `has_data_length`：1.21.5 起数据数组不再带 VarInt 长度前缀。
     `has_nbt_heightmaps`：1.16 ~ 1.21.4 高度图是单个 NBT 复合标签；
     1.21.5+ 是 Prefixed Array of Heightmap。
-    `block_entity_anonymous`：1.16/1.17 的方块实体是「可选具名 NBT」
-    （`nbt[]varint`），1.18+ 是「可选匿名 NBT」（`chunkBlockEntity`）。
+    `block_entity_anonymous`：1.16 ~ 1.20 的方块实体 NBT 是**具名**，
+    1.20.2+ 是**匿名**（见 `_read_block_entity_nbt`）。
+    `heightmap_anonymous`：高度图 NBT 的编码族。1.16 ~ 1.20.1 具名，
+    1.20.2+ 匿名（协议 764 起）。
+    `has_trust_edges`：1.18 ~ 1.19.4（协议 757~762）光照段前有
+    `trustEdges: Bool`，1.20 起移除。
     """
     if not (1 <= section_count <= MAX_SECTIONS):
         section_count = DEFAULT_SECTIONS
@@ -477,7 +559,8 @@ def parse_chunk_data_packet(
             return None
 
         heightmaps = (
-            _parse_heightmaps_nbt(buf) if has_nbt_heightmaps else _parse_heightmaps(buf)
+            _parse_heightmaps_nbt(buf, anonymous=heightmap_anonymous)
+            if has_nbt_heightmaps else _parse_heightmaps(buf)
         )
 
         data_len = buf.read_varint()
@@ -492,7 +575,7 @@ def parse_chunk_data_packet(
             return None
 
         block_entities = _parse_block_entities(buf, anonymous=block_entity_anonymous)
-        light = _parse_light(buf)
+        light = _parse_light(buf, has_trust_edges=has_trust_edges)
 
         if not buf.at_end():
             return None
@@ -805,7 +888,9 @@ def _legacy_section_states(blocks: bytes, registry: Any) -> list[int]:
 #   2. 光照数组内嵌在每节之后，而不是包尾统一排列。
 MID_MIN_BPE = 4
 MID_MAX_BPE = 16          # Forge 可到 16
-MID_GLOBAL_ID_MAX = 0x1FFF  # 全局调色板 13 位
+# 调色板项 = 全局 id。原版 13 位（≤8191）；Forge 扩展方块 id 会用满 16 位
+# （bpe=16 就是为它准备的），上限按 16 位放行，垃圾数据由 longCount 硬校验拦截
+MID_GLOBAL_ID_MAX = 0xFFFF
 
 
 def _unpack_spanning_long_array(
@@ -1135,7 +1220,9 @@ def parse_flattened_chunk_data_packet(
             return None
         section_bytes = buf.read(data_len)
 
-        block_entities = _parse_block_entities(buf, anonymous=False)
+        # 1.16 / 1.17：blockEntities 是纯具名 NBT 数组（无 packed_xz/type 前缀），
+        # 与 1.18+ 的 chunkBlockEntity 结构不同，必须走专用解析器。
+        block_entities = _parse_inline_nbt_block_entities(buf)
         if not buf.at_end():
             return None
 
@@ -1225,8 +1312,27 @@ def parse_caves_chunk_data_packet(
     payload: bytes,
     section_count: int = 24,
     min_section_y: int = -4,
+    protocol_version: int | None = None,
 ) -> ParsedChunk | None:
-    """解析 1.18.2 的 Chunk Data and Update Light（0x22）包"""
+    """
+    解析 1.18 ~ 1.21.4 的 Chunk Data and Update Light 包。
+
+    与 1.21.5+ 的差异：section 内无 fluid_count、数据数组带长度前缀、
+    高度图是 NBT（1.20.2 起为匿名 NBT）。
+
+    `protocol_version` 决定两处版本相关编码：
+      * 高度图 NBT 具名（≤ 763）/ 匿名（≥ 764）
+      * 光照段前的 `trustEdges`（757~762 有，763 起无）
+    为 None 时按「最新已知布局」处理（匿名高度图 + 无 trustEdges）。
+    """
+    proto = protocol_version
+    heightmap_anonymous = (
+        proto is None or proto >= HEIGHTMAP_ANON_MIN_PROTOCOL
+    )
+    has_trust_edges = proto is not None and proto <= TRUST_EDGES_MAX_PROTOCOL
+    block_entity_anonymous = (
+        proto is None or proto >= BLOCK_ENTITY_ANON_MIN_PROTOCOL
+    )
     return parse_chunk_data_packet(
         payload,
         section_count=section_count,
@@ -1234,19 +1340,33 @@ def parse_caves_chunk_data_packet(
         has_fluid_count=False,
         has_data_length=True,
         has_nbt_heightmaps=True,
-        block_entity_anonymous=True,
+        block_entity_anonymous=block_entity_anonymous,
+        heightmap_anonymous=heightmap_anonymous,
+        has_trust_edges=has_trust_edges,
     )
 
 
-def parse_update_light_packet(payload: bytes) -> ParsedLight | None:
-    """解析独立的 Update Light 包"""
+def parse_update_light_packet(
+    payload: bytes,
+    protocol_version: int | None = None,
+) -> ParsedLight | None:
+    """
+    解析独立的 Update Light 包。
+
+    `protocol_version`：1.18 ~ 1.19.4（757~762）在 bitset 前有
+    `trustEdges: Bool`，1.20 起移除。
+    """
     try:
         buf = PacketBuffer(payload)
         chunk_x = buf.read_varint()
         chunk_z = buf.read_varint()
         if abs(chunk_x) > 1_000_000 or abs(chunk_z) > 1_000_000:
             return None
-        light = _parse_light(buf)
+        has_trust_edges = (
+            protocol_version is not None
+            and protocol_version <= TRUST_EDGES_MAX_PROTOCOL
+        )
+        light = _parse_light(buf, has_trust_edges=has_trust_edges)
         if not buf.at_end():
             return None
         return ParsedLight(
@@ -1263,14 +1383,37 @@ def parse_update_light_packet(payload: bytes) -> ParsedLight | None:
         return None
 
 
-def parse_block_entity_data_packet(payload: bytes) -> dict[str, Any] | None:
-    """解析独立的 Block Entity Data 包"""
+def parse_block_entity_data_packet(
+    payload: bytes,
+    protocol_version: int | None = None,
+) -> dict[str, Any] | None:
+    """
+    解析独立的 Block Entity Data（tile_entity_data）包。
+
+    结构：Position + Action + 可选 NBT。NBT 编码族随版本变化
+    （数据源 PrismarineJS 各版本 `packet_tile_entity_data`）：
+      * 1.16 ~ 1.20（≤ 763）：`nbtData: optionalNbt` → **具名**
+      * 1.20.2+（≥ 764）：`nbtData: anonOptionalNbt` → **匿名**
+    首字节 0 表示无 NBT。
+
+    `protocol_version` 为 None（结构探测 / 未知版本）时按**具名**解析，
+    与历史行为一致——探测层只关心「能否解析」，两族都能通过。
+    """
     try:
         buf = PacketBuffer(payload)
         x, y, z = buf.read_position()
         type_id = buf.read_varint()
         start = buf.offset
-        value, end = nbt.parse_named_tag(buf.data, buf.offset)
+        if start < len(buf.data) and buf.data[start] == nbt.TAG_END:
+            value: Any = None
+            end = start + 1
+        else:
+            anonymous = (
+                protocol_version is not None
+                and protocol_version >= BLOCK_ENTITY_ANON_MIN_PROTOCOL
+            )
+            parser = nbt.parse_anonymous_tag if anonymous else nbt.parse_named_tag
+            value, end = parser(buf.data, start)
         buf.offset = end
         if not buf.at_end():
             return None
@@ -1346,7 +1489,10 @@ def _to_signed_long(value: int) -> int:
 
 
 def _build_palette_entry(registry: Any, state_id: int) -> Any:
-    """把全局方块状态 ID 转成 Anvil 调色板项（Name + Properties）"""
+    """把全局方块状态 ID 转成 Anvil 调色板项（Name + Properties）
+
+    注册表查不到时降级为空气，并登记该 ID（供会话结束时汇总告警）。
+    """
     if registry is not None and getattr(registry, "loaded", False):
         state = registry.name_for(state_id)
         if state is not None:
@@ -1359,6 +1505,10 @@ def _build_palette_entry(registry: Any, state_id: int) -> Any:
                     }),
                 })
             return nbt.compound({"Name": nbt.String(state.name)})
+        # 注册表未收录（常见于模组方块）：登记后降级为空气
+        note_unknown = getattr(registry, "note_unknown", None)
+        if callable(note_unknown):
+            note_unknown(state_id)
     # 降级：无法解析时使用空气，至少保证文件可被加载
     return nbt.compound({"Name": nbt.String("minecraft:air")})
 

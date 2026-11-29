@@ -295,7 +295,14 @@ def test_flattened_parse():
 # --------------------------------------------------------------------------
 # 1.18.2 caves 区块构造
 # --------------------------------------------------------------------------
-def build_1_18_chunk(cx, cz, section_count=24):
+def build_1_18_chunk(cx, cz, section_count=24, trust_edges=True):
+    """
+    构造 1.18 ~ 1.19.4（协议 757~762）的区块包。
+
+    ⚠️ 这几个版本的光照段前有一个 `trustEdges: Bool` 字段
+    （数据源 PrismarineJS pc/1.18.2 protocol.json 的 packet_map_chunk），
+    1.20（763）起移除。`trust_edges=False` 用于验证 1.20+ 的布局。
+    """
     stone = REGISTRY.state_id_for_name("stone")
 
     section = bytearray()
@@ -313,10 +320,12 @@ def build_1_18_chunk(cx, cz, section_count=24):
 
     payload = bytearray()
     payload += struct.pack(">i", cx) + struct.pack(">i", cz)
-    payload += nbt.build_root({}, "")     # heightmaps NBT
+    payload += nbt.build_root({}, "")     # heightmaps NBT（1.18 是具名 NBT）
     payload += write_varint(len(data))
     payload += bytes(data)
     payload += write_varint(0)            # block entities
+    if trust_edges:
+        payload += bytes([1])             # trustEdges（757~762）
     # light: 4 个空 bitset + 2 个空数组
     payload += write_varint(0) * 6
     return bytes(payload)
@@ -325,7 +334,8 @@ def build_1_18_chunk(cx, cz, section_count=24):
 def test_caves_parse():
     print("\n== 1.18.2 caves 区块解析 ==")
     payload = build_1_18_chunk(4, 4, section_count=24)
-    chunk = parse_caves_chunk_data_packet(payload, section_count=24, min_section_y=-4)
+    chunk = parse_caves_chunk_data_packet(
+        payload, section_count=24, min_section_y=-4, protocol_version=758)
     check("解析成功", chunk is not None)
     if chunk is None:
         return

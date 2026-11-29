@@ -56,7 +56,11 @@ PRISMARINE_VERSION_DIRS: dict[int, str] = {
     772: "1.21.8",    # 1.21.7 与 1.21.8 同协议号
     773: "1.21.9",    # 1.21.9 与 1.21.10 同协议号
     774: "1.21.11",
-    777: "26.1",     # PrismarineJS 尚无 26.3 目录，26.1 为最新可用数据
+    # 26.x：PrismarineJS 目前只有 26.1 目录（26.1.1/26.1.2/26.2/26.3 均 404），
+    # 26.1 是全部 26.x 中最新可用的方块数据
+    775: "26.1",     # 26.1 / 26.1.1 / 26.1.2
+    776: "26.1",     # 26.2（PrismarineJS 无目录，用 26.1 数据）
+    777: "26.1",     # 26.3（PrismarineJS 无目录，用 26.1 数据）
 }
 # 1.9 ~ 1.12.2（107~340）：区块方块已通过 legacy_blocks 归一化为现代名称，
 # 因此同样用 1.18 注册表（与写入的 DataVersion 2975 保持一致）
@@ -106,6 +110,8 @@ PROTOCOL_DATA_VERSION: dict[int, int] = {
     772: 4440,   # 1.21.7 / 1.21.8
     773: 4556,   # 1.21.9 / 1.21.10
     774: 4671,   # 1.21.11
+    775: 4786,   # 26.1 / 26.1.1 / 26.1.2（PrismarineJS protocolVersions.json）
+    776: 4903,   # 26.2
     777: 5023,   # 26.3
 }
 
@@ -130,6 +136,10 @@ DATA_VERSION_NAMES: dict[int, str] = {
     4554: "1.21.9",
     4556: "1.21.10",
     4671: "1.21.11",
+    4786: "26.1",
+    4788: "26.1.1",
+    4790: "26.1.2",
+    4903: "26.2",
     5023: "26.3",
 }
 
@@ -176,11 +186,24 @@ class BlockStateRegistry:
         self.air_state_id: int = 0
         self._cache: dict[int, BlockState | None] = {}
         self.stats: dict[str, int] = {"hits": 0, "misses": 0}
+        # 注册表**未收录**的状态 ID（通常是模组方块）：用于会话结束时告警。
+        # 只保留少量样本，避免内存随异常数据增长。
+        self.unknown_state_ids: set[int] = set()
+        self.unknown_count: int = 0
+        self._unknown_limit = 64
 
     # ------------------------------------------------------------------ 属性
     @property
     def loaded(self) -> bool:
         return bool(self._ranges)
+
+    @property
+    def is_modded(self) -> bool:
+        """注册表是否包含非 minecraft 命名空间的方块（即模组注册表）"""
+        return any(
+            not name.startswith("minecraft:")
+            for _min, _max, name, _meta in self._ranges
+        )
 
     @property
     def block_count(self) -> int:
@@ -189,6 +212,16 @@ class BlockStateRegistry:
     @property
     def state_count(self) -> int:
         return self._ranges[-1][1] + 1 if self._ranges else 0
+
+    def note_unknown(self, state_id: int) -> None:
+        """
+        记录一个注册表未收录的状态 ID（导出时会被降级为空气）。
+
+        会话结束时由调用方汇总告警，避免刷屏。
+        """
+        self.unknown_count += 1
+        if len(self.unknown_state_ids) < self._unknown_limit:
+            self.unknown_state_ids.add(state_id)
 
     # ------------------------------------------------------------------ 构建
     def _finalize(self) -> None:
@@ -382,10 +415,36 @@ class BlockStateRegistry:
     def describe(self) -> str:
         if not self.loaded:
             return "方块注册表未加载（导出的世界将使用占位方块）"
-        return (
+        text = (
             f"方块注册表: {self.block_count} 个方块 / {self.state_count} 个状态 "
             f"[来源: {self.source}]"
         )
+        if self.is_modded:
+            text += "（含模组方块）"
+        return text
+
+    def unknown_summary(self) -> str | None:
+        """
+        汇总「注册表未收录的状态 ID」的告警文本；无未命中时返回 None。
+
+        这些 ID 在导出时被降级为空气。最常见原因是服务端装了模组，
+        而本程序用的是原版注册表（模组方块 ID 超出原版范围）。
+        """
+        if not self.unknown_count:
+            return None
+        samples = ", ".join(str(i) for i in sorted(self.unknown_state_ids)[:10])
+        more = "" if len(self.unknown_state_ids) <= 10 else " ..."
+        lines = [
+            f"有 {self.unknown_count} 个方块状态 ID 不在注册表内（已降级为空气）",
+            f"  样本 ID: {samples}{more}",
+        ]
+        if not self.is_modded:
+            lines.append(
+                "  如果目标服装了模组，请用 --block-map 指定该整合包的 blocks.json"
+                "（可从服务端 `java -DbundlerMainClass=net.minecraft.data.Main"
+                " -jar server.jar --reports` 生成）"
+            )
+        return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -403,22 +462,55 @@ def _candidate_version_dirs(protocol_version: int) -> list[str]:
     return candidates
 
 
-def find_local_fallback(data_dir: str) -> Path | None:
+def find_local_fallback(
+    data_dir: str,
+    protocol_version: int | None = None,
+) -> Path | None:
     """
-    找不到精确版本的数据时，退而使用任意一个已有的 blocks_*.json。
+    找不到精确版本的数据时，退而使用**协议号最接近**的 blocks_*.json。
 
     方块注册表在不同版本间大体稳定，用邻近版本的数据远好于完全退化为空气。
+
+    ⚠️ 必须按协议号取最近，**不能**按文件名字典序取第一个：
+    `sorted(glob("blocks_*.json"))[0]` 会选中 `blocks_760.json`（1.19.2），
+    而 773/774 等是 1.21.9+，中间隔着十几次方块增删，状态 ID 早已错位，
+    会把地形映射成完全错误的方块（比退化成空气更难察觉）。
     """
+    files: list[tuple[int, Path]] = []
     for directory in (_shared_data_dir(), Path(data_dir)):
         if not directory.exists():
             continue
         try:
-            matches = sorted(directory.glob("blocks_*.json"))
+            matches = list(directory.glob("blocks_*.json"))
         except Exception:
             continue
-        if matches:
-            return matches[0]
-    return None
+        for path in matches:
+            proto = _protocol_from_filename(path.name)
+            if proto is not None:
+                files.append((proto, path))
+        if files:
+            break
+    if not files:
+        return None
+    if protocol_version is None:
+        # 没有目标协议号：取最高版本（最新数据最不容易缺方块）
+        return max(files, key=lambda item: item[0])[1]
+    # 就近选择：先按协议号距离，距离相同时取更高的版本
+    return min(files, key=lambda item: (abs(item[0] - protocol_version), -item[0]))[1]
+
+
+def _protocol_from_filename(name: str) -> int | None:
+    """从 `blocks_<协议号>.json` 解析协议号；格式不符返回 None"""
+    stem = name
+    if stem.endswith(".json"):
+        stem = stem[:-5]
+    prefix = "blocks_"
+    if not stem.startswith(prefix):
+        return None
+    try:
+        return int(stem[len(prefix):])
+    except ValueError:
+        return None
 
 
 def download_block_data(
@@ -493,8 +585,9 @@ def find_block_data(
         if downloaded is not None:
             return downloaded
 
-    # 未知/不可下载版本：退回使用任意已存在的方块数据（好过完全退化为空气）
-    return find_local_fallback(data_dir)
+    # 未知/不可下载版本：退回使用协议号最接近的已存在方块数据
+    # （好过完全退化为空气，也远好过误用远古版本导致方块全错位）
+    return find_local_fallback(data_dir, protocol_version)
 
 
 def load_registry(

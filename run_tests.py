@@ -29,6 +29,8 @@ SUITES = [
     ("镜像模式（mc-mirror-agent 协议 / 端到端 / STATUS 静默）", "mirror_test.py"),
     ("附加捕获（容器内容 / 地图画 / 实体快照 / 出生点）", "extracapture_test.py"),
     ("运行时协议数据（protocol.json 求值器 / 精确表 / Set Slot / 装备 / 双箱）", "protosession_test.py"),
+    ("跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）", "version_encoding_test.py"),
+    ("注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）", "registry_fallback_test.py"),
     ("独立规范校验（对照真实 1.21.10 世界，不依赖项目代码）", "spec_validator.py"),
 ]
 
