@@ -92,7 +92,7 @@ print("=" * 70)
 print(" 审计 5：超大区块（> 255 扇区）")
 print("=" * 70)
 print(f"  SECTORS_PER_CHUNK_MAX = {SECTORS_PER_CHUNK_MAX}")
-print("  已支持外置区块 c.x.z.mcc（见 _save_external_chunk）")
+print("  已支持外置区块 c.x.z.mcc（见 _save_external_chunk_locked）")
 print("  结论: 模组大区块不再写入失败")
 
 print()

@@ -44,8 +44,13 @@ def check(label, condition, extra=""):
         print(f"  [FAIL] {label}" + (f"  ({extra})" if extra else ""))
 
 
-def make_chunk(x: int, z: int, n_sections: int, light: bool) -> bytes:
-    """构造一个最小可加载的区块 NBT（zlib 压缩）"""
+def make_chunk(x: int, z: int, n_sections: int, light: bool,
+               chest: bool = False) -> bytes:
+    """构造一个最小可加载的区块 NBT（zlib 压缩）
+
+    chest=True 时额外写入 (5,3,2) 的空箱子方块实体，用于验证「覆盖写入
+    不会丢掉已捕获的容器内容」。
+    """
     sections = []
     for i in range(n_sections):
         sec: dict = {
@@ -67,7 +72,13 @@ def make_chunk(x: int, z: int, n_sections: int, light: bool) -> bytes:
         "yPos": nbt.Int(-4),
         "Status": nbt.String("full"),
         "sections": nbt.List(nbt.TAG_COMPOUND, sections),
-        "block_entities": nbt.List(nbt.TAG_COMPOUND, []),
+        "block_entities": nbt.List(nbt.TAG_COMPOUND, (
+            [nbt.compound({
+                "id": nbt.String("minecraft:chest"),
+                "x": nbt.Int(5), "y": nbt.Int(3), "z": nbt.Int(2),
+                "Items": nbt.List(nbt.TAG_COMPOUND, []),
+            })] if chest else []
+        )),
         "Heightmaps": nbt.compound({}),
         "structures": nbt.compound({
             "References": nbt.LongArray([]), "starts": nbt.compound({}),
@@ -215,6 +226,88 @@ async def test_memory_cap():
     await ex.shutdown()
 
 
+def _chest_items(root) -> int:
+    """读回区块里 (5,3,2) 箱子的物品数量；方块实体缺失返回 -1"""
+    if root is None:
+        return -1
+    for entry in root.get("block_entities", []):
+        if (int(entry.get("x", 1 << 60)) == 5
+                and int(entry.get("y", 1 << 60)) == 3
+                and int(entry.get("z", 1 << 60)) == 2):
+            return len(entry.get("Items", []) or [])
+    return -1
+
+
+def _items() -> list:
+    return [{"Slot": nbt.Byte(0), "id": nbt.String("minecraft:diamond"),
+             "Count": nbt.Byte(3)}]
+
+
+# --------------------------------------------------------------------------
+# 4. 容器内容在「更完整版本覆盖」后仍然存在
+# --------------------------------------------------------------------------
+async def test_container_survives_overwrite():
+    print("\n== 4. 容器内容不因覆盖写入丢失 ==")
+
+    # 4a：区块先落盘 -> 玩家开箱（补丁写盘）-> 服务端重发更完整版本
+    root_dir = tempfile.mkdtemp(prefix="ctn_ov_")
+    ex = ChunkExtractor(root_dir)
+    await ex.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 1, False, chest=True),
+                                  completeness=1000))
+    check("补丁写入成功",
+          await ex.update_container_items(0, 5, 3, 2, _items()))
+    check("打补丁后箱子有物品", _chest_items(_read(root_dir, 0, 0)) == 1,
+          f"{_chest_items(_read(root_dir, 0, 0))}")
+
+    await ex.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 4, True, chest=True),
+                                  completeness=4100))
+    check("更完整版本覆盖后物品仍在", _chest_items(_read(root_dir, 0, 0)) == 1,
+          f"{_chest_items(_read(root_dir, 0, 0))}")
+    check("覆盖后光照等新数据也保留",
+          (lambda r: r is not None and len(r["sections"]) == 4)(_read(root_dir, 0, 0)))
+    check("同一容器只计一次", ex.containers_captured == 1,
+          f"{ex.containers_captured}")
+    check("统计口径：唯一区块 1 / 覆盖 1",
+          ex.stats["chunks_saved"] == 1 and ex.stats["chunks_rewritten"] == 1,
+          f"saved={ex.stats['chunks_saved']} rewritten={ex.stats['chunks_rewritten']}")
+    await ex.shutdown()
+
+    # 4b：区块还没到就开箱（暂存）-> 落盘 -> 再被更完整版本覆盖
+    root_dir2 = tempfile.mkdtemp(prefix="ctn_ov2_")
+    ex2 = ChunkExtractor(root_dir2)
+    await ex2.update_container_items(0, 5, 3, 2, _items())
+    await ex2.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 1, False, chest=True),
+                                   completeness=1000))
+    check("暂存路径落盘后物品存在", _chest_items(_read(root_dir2, 0, 0)) == 1,
+          f"{_chest_items(_read(root_dir2, 0, 0))}")
+    await ex2.save_chunk(ChunkData(0, 0, make_chunk(0, 0, 4, True, chest=True),
+                                   completeness=4100))
+    check("暂存路径覆盖后物品仍在", _chest_items(_read(root_dir2, 0, 0)) == 1,
+          f"{_chest_items(_read(root_dir2, 0, 0))}")
+    await ex2.shutdown()
+
+
+# --------------------------------------------------------------------------
+# 5. 容器补丁的内存上限
+# --------------------------------------------------------------------------
+async def test_container_patch_cap():
+    print("\n== 5. 容器补丁内存上限 ==")
+    from core.chunk_extractor import MAX_CONTAINER_PATCHES
+    root_dir = tempfile.mkdtemp(prefix="ctn_cap_")
+    ex = ChunkExtractor(root_dir)
+    for i in range(MAX_CONTAINER_PATCHES + 10):
+        ex._register_container_patch(0, 5, 3, i, _items())
+    total = sum(len(v) for v in ex._container_patches.values())
+    check(f"补丁数不超过上限 {MAX_CONTAINER_PATCHES}",
+          total <= MAX_CONTAINER_PATCHES, f"{total}")
+    check("计数集合同步淘汰",
+          len(ex._counted_containers) <= MAX_CONTAINER_PATCHES,
+          f"{len(ex._counted_containers)}")
+    check("最旧的补丁已被淘汰",
+          (0, 5, 3, 0) not in ex._counted_containers)
+    await ex.shutdown()
+
+
 def main():
     print("=" * 72)
     print("  区块去重「完成度」回归测试")
@@ -222,6 +315,8 @@ def main():
     test_completeness()
     asyncio.run(test_dedup())
     asyncio.run(test_memory_cap())
+    asyncio.run(test_container_survives_overwrite())
+    asyncio.run(test_container_patch_cap())
     print("\n" + "=" * 72)
     print(f"  结果: {PASS} 通过, {FAIL} 失败")
     print("=" * 72)

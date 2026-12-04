@@ -14,7 +14,7 @@ import struct
 import time
 import zlib
 from collections import deque
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -31,6 +31,10 @@ SECTORS_PER_CHUNK_MAX = 255
 
 # 去重集合的内存上限：超出后按 LRU 淘汰，避免长时间挂机内存无限增长
 MAX_TRACKED_CHUNKS = 200_000
+
+# 容器补丁的内存上限：每个条目只是一格容器的物品列表，4096 条足够覆盖
+# 一局游戏里玩家实际打开的容器数量；超出后按 FIFO 丢弃最旧的
+MAX_CONTAINER_PATCHES = 4096
 
 # 维度名 -> 目录名。未知维度（模组）会被安全地映射到 dimension_<n>
 KNOWN_DIMENSION_DIRS: dict[str, str] = {
@@ -102,6 +106,7 @@ class ExtractorStats(TypedDict):
     """
 
     chunks_saved: int
+    chunks_rewritten: int
     chunks_failed: int
     dimensions: set[str]
 
@@ -283,7 +288,48 @@ class AnvilWriter:
         """把（已 zlib 压缩的）区块 NBT 写入区域文件"""
         if not compressed_nbt:
             return False
+        async with self.lock:
+            return await self._save_chunk_locked(
+                chunk_x, chunk_z, compressed_nbt, dimension, subdir
+            )
 
+    async def read_modify_write(
+        self,
+        chunk_x: int,
+        chunk_z: int,
+        dimension: Any,
+        mutate: Callable[[bytes], bytes | None],
+        subdir: str = "region",
+    ) -> bool:
+        """原子「读-改-写」：整段持有区域锁。
+
+        为什么必须原子：容器补丁是「读回区块 -> 合并 Items -> 写回」。
+        若读与写之间被另一个 `save_chunk`（服务端重发更完整区块）插入，
+        补丁会把**旧版本**写回去，丢掉刚到的光照/新数据。
+        `mutate` 收到解压后的 NBT 字节，返回新的压缩字节；返回 None 表示放弃。
+        """
+        async with self.lock:
+            region_file = self._get_region_path(chunk_x, chunk_z, dimension, subdir)
+            index = (chunk_x & 31) + (chunk_z & 31) * 32
+            raw = await asyncio.to_thread(self._read_chunk_sync, region_file, index)
+            if raw is None:
+                return False
+            new_data = mutate(raw)
+            if not new_data:
+                return False
+            return await self._save_chunk_locked(
+                chunk_x, chunk_z, new_data, dimension, subdir
+            )
+
+    async def _save_chunk_locked(
+        self,
+        chunk_x: int,
+        chunk_z: int,
+        compressed_nbt: bytes,
+        dimension: Any = 0,
+        subdir: str = "region",
+    ) -> bool:
+        """实际写入（调用方必须已持有 `self.lock`）"""
         sector_data = self._build_sector_data(compressed_nbt)
         sector_count = len(sector_data) // SECTOR_SIZE
         if sector_count == 0:
@@ -292,7 +338,7 @@ class AnvilWriter:
 
         # 超过 255 扇区（约 1020 KiB）时必须外置为 c.x.z.mcc
         if sector_count > SECTORS_PER_CHUNK_MAX:
-            return await self._save_external_chunk(
+            return await self._save_external_chunk_locked(
                 chunk_x, chunk_z, compressed_nbt, dimension, subdir
             )
 
@@ -300,17 +346,16 @@ class AnvilWriter:
         local_x = chunk_x & 31
         local_z = chunk_z & 31
 
-        async with self.lock:
-            try:
-                # 磁盘 I/O 是阻塞的：放到线程里执行，避免拖住整个事件循环
-                ok = await asyncio.to_thread(
-                    self._write_chunk_sync,
-                    region_file, local_x, local_z,
-                    sector_data, sector_count, chunk_x, chunk_z, dimension,
-                )
-            except Exception as exc:
-                logger.error(f"保存区块 ({chunk_x}, {chunk_z}) 失败: {exc}", exc_info=True)
-                return False
+        try:
+            # 磁盘 I/O 是阻塞的：放到线程里执行，避免拖住整个事件循环
+            ok = await asyncio.to_thread(
+                self._write_chunk_sync,
+                region_file, local_x, local_z,
+                sector_data, sector_count, chunk_x, chunk_z, dimension,
+            )
+        except Exception as exc:
+            logger.error(f"保存区块 ({chunk_x}, {chunk_z}) 失败: {exc}", exc_info=True)
+            return False
 
         if ok:
             logger.debug(
@@ -380,7 +425,7 @@ class AnvilWriter:
         self.stats.bytes_written += len(sector_data)
         return True
 
-    async def _save_external_chunk(
+    async def _save_external_chunk_locked(
         self,
         chunk_x: int,
         chunk_z: int,
@@ -389,7 +434,7 @@ class AnvilWriter:
         subdir: str = "region",
     ) -> bool:
         """
-        超大区块外置存储。
+        超大区块外置存储（调用方必须已持有 `self.lock`）。
 
         官方规定：当压缩数据超过 255 扇区时，把数据写入 `c.<x>.<z>.mcc`，
         并在区域文件的位置表里写入「压缩类型 | 128」和 length = 1。
@@ -401,15 +446,14 @@ class AnvilWriter:
         local_z = chunk_z & 31
         index = local_x + local_z * 32
 
-        async with self.lock:
-            try:
-                ok = await asyncio.to_thread(
-                    self._save_external_chunk_sync,
-                    region_dir, external, region_file, index, compressed_nbt,
-                )
-            except Exception as exc:
-                logger.error(f"外置区块 ({chunk_x}, {chunk_z}) 失败: {exc}")
-                return False
+        try:
+            ok = await asyncio.to_thread(
+                self._save_external_chunk_sync,
+                region_dir, external, region_file, index, compressed_nbt,
+            )
+        except Exception as exc:
+            logger.error(f"外置区块 ({chunk_x}, {chunk_z}) 失败: {exc}")
+            return False
 
         if ok:
             logger.debug(
@@ -426,7 +470,7 @@ class AnvilWriter:
         compressed_nbt: bytes,
     ) -> bool:
         """
-        外置区块同步写入（由 _save_external_chunk 通过线程调用）。
+        外置区块同步写入（由 _save_external_chunk_locked 通过线程调用）。
 
         ⚠️ 官方规范（https://minecraft.wiki/w/Region_file_format）：
           "If the compressed chunk data would exceed 1020 KiB (255 sectors),
@@ -492,6 +536,7 @@ class ChunkExtractor:
         self.anvil_writer = AnvilWriter(world_dir)
         self.stats: ExtractorStats = {
             "chunks_saved": 0,
+            "chunks_rewritten": 0,
             "chunks_failed": 0,
             "dimensions": set(),
         }
@@ -514,11 +559,18 @@ class ChunkExtractor:
         self.spawn: tuple[int, int, int] | None = None
         # 已捕获的容器数量（统计展示用）
         self.containers_captured: int = 0
-        # 事后到达的容器内容：(维度, x, y, z) -> Items NBT 列表。
-        # 区块先落盘、玩家之后才开箱是常态，两条路径都要支持：
-        #   区块未保存 -> 暂存，save_chunk 时合并进区块 NBT
-        #   区块已保存 -> read_chunk 读回、打补丁、重写
-        self._pending_containers: dict[tuple[Any, int, int, int], list] = {}
+        # 已捕获的容器内容「持久补丁」：
+        #   (维度, chunk_x, chunk_z) -> {(x, y, z): Items NBT 列表}
+        #
+        # 为什么是「持久」而不是「暂存」：服务端可能对同一区块分阶段重发，
+        # 后到的更完整版本会**整块重写**该区块。若把容器内容当成一次性暂存
+        # （合并后即删除），重写时就没有东西可合并了，箱子内容会静默消失。
+        # 因此这里保留全部补丁，每次写该区块都重新合并一遍（合并是幂等的）。
+        self._container_patches: dict[tuple[Any, int, int], dict[tuple[int, int, int], list]] = {}
+        # 补丁条目的插入顺序（FIFO 淘汰，防止长时间挂机内存无限增长）
+        self._container_order: deque[tuple[Any, int, int, int]] = deque()
+        # 已计入 containers_captured 的容器坐标（重放时避免重复计数）
+        self._counted_containers: set[tuple[Any, int, int, int]] = set()
 
     # ------------------------------------------------------------------ 保存
     async def save_chunk(self, chunk_data, dimension: Any = 0) -> bool:
@@ -546,7 +598,8 @@ class ChunkExtractor:
             return False
 
         key = (dimension, chunk_x, chunk_z)
-        if key in self._saved_keys:
+        is_rewrite = key in self._saved_keys
+        if is_rewrite:
             # 已完成度足够高 -> 视为重复，直接跳过
             if score <= self._saved_scores.get(key, 0):
                 return True
@@ -559,9 +612,8 @@ class ChunkExtractor:
             self.stats["chunks_failed"] += 1
             return False
 
-        # 区块落盘前，合并「先开箱、后到区块」暂存的容器内容
-        if self._pending_containers:
-            nbt_data = self._apply_pending_containers(dimension, chunk_x, chunk_z, nbt_data)
+        # 覆盖写入是「整块重写」，已捕获的容器内容必须重新合并回去
+        nbt_data = self._apply_container_patches(dimension, chunk_x, chunk_z, nbt_data)
 
         success = await self.anvil_writer.save_chunk(chunk_x, chunk_z, nbt_data, dimension)
         if not success:
@@ -570,15 +622,19 @@ class ChunkExtractor:
             return False
 
         self._track_key(key, score)
-        self.stats["chunks_saved"] += 1
+        if is_rewrite:
+            self.stats["chunks_rewritten"] += 1
+        else:
+            self.stats["chunks_saved"] += 1
         self.stats["dimensions"].add(str(dimension))
         if block_entities:
             await self._save_block_entities(chunk_x, chunk_z, block_entities, dimension)
 
-        if self.stats["chunks_saved"] % 50 == 0:
+        written = self.stats["chunks_saved"] + self.stats["chunks_rewritten"]
+        if written % 50 == 0:
             logger.info(
                 f"进度: 已保存 {self.stats['chunks_saved']} 个区块 "
-                f"(失败 {self.stats['chunks_failed']})"
+                f"(覆盖 {self.stats['chunks_rewritten']} 次, 失败 {self.stats['chunks_failed']})"
             )
         return True
 
@@ -618,54 +674,77 @@ class ChunkExtractor:
     async def update_container_items(
         self, dimension: Any, x: int, y: int, z: int, items: list
     ) -> bool:
-        """把打开过的容器内容合并进 (x,y,z) 处方块实体的 Items。"""
-        chunk_key = (dimension, x >> 4, z >> 4)
-        if chunk_key in self._saved_keys:
+        """把打开过的容器内容合并进 (x,y,z) 处方块实体的 Items。
+
+        两条路径：
+          * 区块已落盘 -> 立刻原子读改写，补丁写进磁盘；
+          * 区块还没到 -> 只登记补丁，等该区块落盘时合并。
+        无论哪条路径，补丁都会**保留**在 `_container_patches` 里，
+        因为之后更完整的区块版本可能整块重写，必须重新合并。
+        """
+        self._register_container_patch(dimension, x, y, z, items)
+        if (dimension, x >> 4, z >> 4) in self._saved_keys:
             return await self._patch_saved_chunk(dimension, x, y, z, items)
-        # 区块还没到：暂存，等该区块落盘时合并（计数在真正合并时进行）
-        self._pending_containers[(dimension, x, y, z)] = items
         return True
+
+    def _register_container_patch(
+        self, dimension: Any, x: int, y: int, z: int, items: list
+    ) -> None:
+        """登记/更新一条容器补丁（含 FIFO 上限与计数去重）"""
+        self._container_patches.setdefault(
+            (dimension, x >> 4, z >> 4), {}
+        )[(x, y, z)] = items
+
+        key = (dimension, x, y, z)
+        if key in self._counted_containers:
+            return
+        self._counted_containers.add(key)
+        self.containers_captured += 1
+        self._container_order.append(key)
+        while len(self._container_order) > MAX_CONTAINER_PATCHES:
+            oldest = self._container_order.popleft()
+            self._counted_containers.discard(oldest)
+            dim, ox, oy, oz = oldest
+            chunk_patches = self._container_patches.get((dim, ox >> 4, oz >> 4))
+            if chunk_patches is not None:
+                chunk_patches.pop((ox, oy, oz), None)
+                if not chunk_patches:
+                    self._container_patches.pop((dim, ox >> 4, oz >> 4), None)
+            logger.debug(f"容器补丁超过上限，已丢弃最旧条目 ({ox}, {oy}, {oz})")
 
     async def _patch_saved_chunk(
         self, dimension: Any, x: int, y: int, z: int, items: list
     ) -> bool:
-        raw = await self.anvil_writer.read_chunk(x >> 4, z >> 4, dimension)
-        if raw is None:
-            # 区块记录读不回（理论不应发生）：退回暂存，等区块重发
-            self._pending_containers[(dimension, x, y, z)] = items
-            return False
-        try:
-            root, _end = nbt.parse_named_tag(raw, 0)
-        except Exception:
-            return False
-        if not isinstance(root, dict) or not _merge_items_into_root(root, x, y, z, items):
-            return False
-        compressed = zlib.compress(nbt.build_root(root, ""), 6)
-        ok = await self.anvil_writer.save_chunk(x >> 4, z >> 4, compressed, dimension)
-        if ok:
-            self.containers_captured += 1
-        return ok
+        """已落盘区块：原子读改写，把 Items 补进方块实体"""
 
-    def _apply_pending_containers(
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict) or not _merge_items_into_root(root, x, y, z, items):
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            x >> 4, z >> 4, dimension, mutate
+        )
+
+    def _apply_container_patches(
         self, dimension: Any, chunk_x: int, chunk_z: int, compressed: bytes
     ) -> bytes:
-        matching = [
-            key for key in self._pending_containers
-            if key[0] == dimension and (key[1] >> 4) == chunk_x and (key[3] >> 4) == chunk_z
-        ]
-        if not matching:
+        """把该区块所有已捕获的容器内容重新合并进区块 NBT（幂等，不消费补丁）"""
+        chunk_patches = self._container_patches.get((dimension, chunk_x, chunk_z))
+        if not chunk_patches:
             return compressed
         try:
             root, _end = nbt.parse_named_tag(zlib.decompress(compressed), 0)
             if not isinstance(root, dict):
                 return compressed
             changed = False
-            for key in matching:
-                _, x, y, z = key
-                items = self._pending_containers.pop(key)
+            for (x, y, z), items in chunk_patches.items():
                 if _merge_items_into_root(root, x, y, z, items):
                     changed = True
-                    self.containers_captured += 1
             if not changed:
                 return compressed
             return zlib.compress(nbt.build_root(root, ""), 6)
@@ -745,11 +824,12 @@ class ChunkExtractor:
         await self.drain()
 
         saved = self.stats["chunks_saved"]
+        rewritten = self.stats["chunks_rewritten"]
         failed = self.stats["chunks_failed"]
         dims = len(self.stats["dimensions"])
         external = self.anvil_writer.stats.external_chunks
         logger.info(
-            f"区块统计: 成功={saved}, 失败={failed}, 维度={dims}"
+            f"区块统计: 成功={saved}, 覆盖={rewritten}, 失败={failed}, 维度={dims}"
             + (f", 外置={external}" if external else "")
         )
 
@@ -763,7 +843,7 @@ class ChunkExtractor:
                 spawn=self.spawn,
             )
         if self.containers_captured:
-            logger.info(f"容器内容: 已合并 {self.containers_captured} 个")
+            logger.info(f"容器内容: 已捕获 {self.containers_captured} 个")
         logger.info("区块提取器已关闭")
 
 
