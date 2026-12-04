@@ -1,6 +1,41 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-12-04（对应版本 2.5.1）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-12-04（对应版本 2.5.2）**，与当前代码一致。
+>
+> **自 2026-12-04 起的修订（第十三轮：CI/CD 自动构建 onedir exe 与 agent jar）**：
+>
+> **一、冻结（PyInstaller）后三处必然失效，已修**：
+> `Path(__file__).parent / "data"`（`block_registry` / `data_tables` / `protocol_json`）
+> 在 onedir 下落在 `_internal/base_library.zip` 内，`mkdir` 必失败。新增
+> `core/paths.py` 三件套：`app_root()` / `bundled_data_dir()` / `writable_data_dir()`
+> （冻结后数据目录不可写时依次退 `%LOCALAPPDATA%/MinecraftProxy/data`、临时目录）。
+> 三个数据模块改为「读 = 可写目录 + 内置只读目录，写 = 只写可写目录」；
+> **源码模式 `bundled_data_dir()` 返回 `None`**，否则
+> `tests/registry_fallback_test.py` 把共享目录 patch 到空目录的隔离会失效。
+> `main.py --doctor` 在冻结时改为进程内调用 `tools.doctor.main()`（原来的
+> `sys.executable tools/doctor.py` 在 exe 下不存在）；`tools/doctor.py` 的 `ROOT`
+> 改用 `app_root()`，`main(argv=None)` 可被程序内与测试调用，冻结时跳过
+> `agent/test/run_smoke.py`（记 WARN）与 `agent/lib` 检查（fat jar 已内嵌 byte-buddy）。
+>
+> **二、新增 `--version`**：输出 `MinecraftProxy <core.__version__>`。
+>
+> **三、构建入口 `tools/build_exe.py` + `MinecraftProxy.spec`（onedir，非单文件）**：
+> 清理 → PyInstaller → 复制 `agent/mc-mirror-agent.jar` 到 `dist/MinecraftProxy/agent/`
+> → 写 `VERSION.txt`（版本 / git sha / 构建时间）→ 打
+> `dist/MinecraftProxy-<版本>-win64.zip` → 冒烟（`--version` / `--doctor` 必须 rc=0）。
+> `--dry-run` / `--no-smoke` 供测试与排障。构建期依赖只有 `requirements-build.txt`
+> （PyInstaller），运行时仍零第三方依赖。
+>
+> **四、CI/CD**：`.github/workflows/ci.yml`（ruff + mypy、Windows+Linux × 3.10–3.12
+> 测试矩阵、调用构建）、`_build.yml`（可复用：Windows onedir exe + ubuntu temurin 17
+> 构建并校验 agent jar）、`release.yml`（push `v*` tag → `gh release create
+> --generate-notes` 上传 zip 与 jar）。CI 先跑 `tools/fetch_seed_data.py` 预取数据表塞进
+> `_internal/core/data`（失败不阻塞），让 exe 在离线环境也能直接抓取。
+>
+> **五、新增 `tests/packaging_test.py`（33 断言）**：monkeypatch `sys.frozen` /
+> `sys.executable` / `sys._MEIPASS` 验证三套路径、不可写回退、doctor 进程内入口、
+> `--version`、`build_exe --dry-run`、spec 是 onedir、三个工作流配置。
+> 套件总数 19 → 20，断言 991 → 1024。
 >
 > **自 2026-12-04 起的修订（第十二轮：容器内容不因覆盖丢失 + 预检/编码缺陷）**：
 >
@@ -109,8 +144,8 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：19 套件 **991 断言**全通过（第十二轮复验）；
-> mypy **23 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
+> **六、发布前自检（第十一轮）**：20 套件 **1024 断言**全通过（第十二轮复验）；
+> mypy **29 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
 > ---
@@ -259,7 +294,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（19 套件 991 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（20 套件 1024 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -316,12 +351,15 @@ Python >= 3.10          # 实测 3.11.2
 ```
 MinecraftProxy/
 ├── main.py                      # [新增] 程序入口（直接运行，含命令行）
-├── run_tests.py                 # [新增] 统一测试入口（19 套件）
+├── run_tests.py                 # [新增] 统一测试入口（20 套件）
 ├── pyproject.toml               # [新增] 仅 mypy / ruff 配置（无打包配置）
+├── MinecraftProxy.spec          # [新增] PyInstaller onedir 打包规格（非单文件）
+├── requirements-build.txt       # [新增] 仅构建期依赖（PyInstaller）
 ├── README.md                    # [新增] 使用说明
 ├── .gitignore                   # [新增] 忽略产物与数据表缓存
+├── .github/workflows/           # [新增] ci.yml / _build.yml / release.yml
 ├── core/                        # [新增] 程序内部模块（非对外库）
-│   ├── __init__.py              # 仅存放 __version__（2.5.1）
+│   ├── __init__.py              # 仅存放 __version__（2.5.2）
 │   ├── proxy.py                 # TCP 转发 + 会话生命周期
 │   ├── mirror.py                # [新增] 镜像模式服务端（agent 的明文帧 → 状态机）
 │   ├── protocol_json.py         # [新增] protocol.json 运行时解析（精确表 + 类型求值器）
@@ -342,6 +380,7 @@ MinecraftProxy/
 │   ├── varint.py                # VarInt / 帧切分
 │   ├── logger.py                # 日志
 │   ├── console.py               # [新增] 终端编码兜底（safe_console：GBK 下 emoji 降级）
+│   ├── paths.py                 # [新增] 冻结/源码两套根目录（app_root / bundled / writable）
 │   └── data/                    # 数据表缓存（首次运行自动下载，blocks_*.json 已 gitignore）
 │       ├── blocks_760.json      # 586 KB（1.19.2）
 │       ├── blocks_766.json      # 519 KB（1.20.5）
@@ -358,24 +397,27 @@ MinecraftProxy/
 │   │                            # netty-compile.jar（仅编译期，不入 fat jar）
 │   ├── build.bat / build.sh     # 一键构建（产物 mc-mirror-agent.jar 已 gitignore）
 │   └── test/                    # TestHarness.java（netty 测试桩）+ run_smoke.py
-├── tests/                       # [新增] 测试套件（19 个脚本 + audit + 真实抓包固件）
+├── tests/                       # [新增] 测试套件（20 个脚本 + audit + 真实抓包固件）
 │   └── fixtures/                # [新增] 真实服务器抓包固件（ViaVersion 未翻译负载）
-├── tools/
-│   └── precheck.py              # [新增] 目标服务器预检（协议号 / 可抓取性 / online-mode）
+├── tools/                       # [新增] 命令行工具（常规包，含 __init__.py）
+│   ├── precheck.py              # 目标服务器预检（协议号 / 可抓取性 / online-mode）
+│   ├── doctor.py                # [新增] 环境自检（数据表 / agent / 端口 / 冒烟）
+│   ├── build_exe.py             # [新增] 构建 onedir exe（清理→打包→复制 jar→写版本→zip→冒烟）
+│   └── fetch_seed_data.py       # [新增] CI 预取数据表（塞进 exe 的 _internal/core/data）
 └── docs/handoff/                # [新增] 本文档
 ```
 
-**关键文件说明**（行数为 2026-11-29 实测值）：
+**关键文件说明**（行数为 2026-12-04 实测值）：
 
 | 文件路径 | 改动类型 | 作用 | 行数 |
 |---|---|---|---|
-| `main.py` | 新增 | 程序入口 + 命令行（唯一入口） | 372 |
+| `main.py` | 新增 | 程序入口 + 命令行（唯一入口，含 `--version` 与冻结适配） | 386 |
 | `core/chunk_format.py` | 新增 | 区块包解析 + Anvil NBT 构建 | 1796 |
 | `core/protocol.py` | 新增 | 协议状态机、区块分发、维度跟踪、注册表收集 | 1275 |
 | `core/packet_ids.py` | 新增 | 版本自适应 ID 解析 | 1008 |
 | `core/chunk_extractor.py` | 新增 | `.mca` 扇区分配与外置区块、完成度去重、容器补丁 | 986 |
-| `core/block_registry.py` | 新增 | 方块 ID→名称映射（含就近回退 + 模组告警） | 618 |
-| `core/protocol_json.py` | 新增 | protocol.json 运行时解析（精确表 + 类型求值器） | 579 |
+| `core/block_registry.py` | 新增 | 方块 ID→名称映射（含就近回退 + 模组告警） | 631 |
+| `core/protocol_json.py` | 新增 | protocol.json 运行时解析（精确表 + 类型求值器） | 590 |
 | `core/proxy.py` | 新增 | 字节透明转发 + 背压 | 494 |
 | `core/legacy_blocks.py` | 新增 | 1.8 ~ 1.12.2 数字方块 ID → 现代方块名 | 419 |
 | `core/nbt.py` | 新增 | NBT 解析/序列化（含匿名标签） | 355 |
@@ -387,7 +429,14 @@ MinecraftProxy/
 | `core/varint.py` | 修改 | VarInt 编解码 + 压缩帧切分（`read_packet`） | 213 |
 | `core/datatypes.py` | 新增 | 有界读取器（支撑结构探测） | 189 |
 | `core/maps.py` | 新增 | 地图画累积 | 174 |
-| `core/data_tables.py` | 新增 | 物品/实体 id→名称 | 126 |
+| `core/data_tables.py` | 新增 | 物品/实体 id→名称 | 143 |
+| `core/paths.py` | 新增 | 冻结/源码两套根目录（内置只读数据 + 可写数据目录） | 122 |
+| `tools/precheck.py` | 新增 | 目标服务器预检 | 340 |
+| `tools/doctor.py` | 新增 | 环境自检（含冻结适配） | 175 |
+| `tools/build_exe.py` | 新增 | 构建 onedir exe + zip + 冒烟 | 181 |
+| `tools/fetch_seed_data.py` | 新增 | CI 预取数据表 | 67 |
+| `MinecraftProxy.spec` | 新增 | PyInstaller onedir 规格 | 75 |
+| `run_tests.py` | 新增 | 统一测试入口（20 套件） | 79 |
 | `core/logger.py` | 修改 | 新增 `set_global_level()` | 71 |
 | `core/__init__.py` | 新增 | 仅存放 `__version__` | 10 |
 
@@ -863,7 +912,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（19 套件 / 991 断言）
+python run_tests.py           # 预期：全部测试通过（20 套件 / 1024 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -873,7 +922,28 @@ Test-NetConnection -ComputerName 127.0.0.1 -Port 25565
 # 预期：TcpTestSucceeded : True
 ```
 
-### 8.3 生产环境部署
+### 8.3 免安装 exe 部署（CI/CD 产物）
+
+```bash
+# 下载 release 里的 MinecraftProxy-<版本>-win64.zip，解压到任意可写目录（勿放 Program Files）
+MinecraftProxy.exe --doctor                 # 8 项自检（冻结时 agent 冒烟/库检查自动跳过）
+MinecraftProxy.exe --version                # 打印版本（来自 core.__version__）
+MinecraftProxy.exe --target mc.example.com:25565 --world-dir D:\worlds\prod --no-prompt
+```
+
+- 目录结构：`MinecraftProxy.exe`（引导器）、`_internal/`（解释器 + 全部 Python 模块 +
+  内置 `core/data` 数据表）、`agent/mc-mirror-agent.jar`（正版服镜像模式用）、
+  `VERSION.txt`（版本 / git sha / 构建时间）。
+- 首次运行仍会联网补下载未内置的方块表；`core/data` 必须可写（不可写时自动退
+  `%LOCALAPPDATA%\MinecraftProxy\data`，再退临时目录）。
+- 自行构建：`python -m pip install -r requirements-build.txt && python tools/build_exe.py`
+  （产物在 `dist/`；`--dry-run` 只打印步骤，`--no-smoke` 跳过冒烟）。
+- CI/CD：`.github/workflows/ci.yml`（push/PR：ruff + mypy、Windows+Linux ×
+  Python 3.10–3.12 全量测试、构建 exe 与 agent jar 并上传 artifact）；
+  `release.yml`（推送 `v*` tag 自动建 Release，附 `MinecraftProxy-<版本>-win64.zip`
+  与 `mc-mirror-agent.jar`）。
+
+### 8.4 生产环境部署
 
 ```bash
 # 1. 以包形式安装到虚拟环境
@@ -892,7 +962,7 @@ dir D:\worlds\prod
 # 预期存在：level.dat、session.lock、region\r.0.0.mca
 ```
 
-### 8.4 常见问题
+### 8.5 常见问题
 
 | 问题 | 解决方案 |
 |---|---|
@@ -908,7 +978,7 @@ dir D:\worlds\prod
 
 ## 9. 测试说明
 
-**测试文件位置**：`tests/`（19 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
+**测试文件位置**：`tests/`（20 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
 
 ```
 tests/
@@ -930,6 +1000,7 @@ tests/
 ├── version_encoding_test.py 303 行  # 跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）
 ├── registry_fallback_test.py 247 行 # 注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）
 ├── chunk_dedup_test.py      327 行  # 分阶段重发去重（完成度 / 覆盖 / 容器补丁 / 内存上限 / 统计口径）
+├── packaging_test.py        205 行  # 打包与冻结路径（frozen 根目录 / doctor 入口 / --version / CI 配置）
 ├── spec_validator.py        529 行  # 独立规范校验（自写 NBT 读取器，对照真实世界）
 ├── audit.py                 157 行  # 能力边界审计（对照官方规范）
 └── fixtures/                        # 真实服务器抓包固件（.bin）
@@ -958,7 +1029,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **991 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1024 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -980,8 +1051,9 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
 | `chunk_dedup_test.py` | 28 | ✅ 0 失败 |
+| `packaging_test.py` | 33 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **991** | **0 失败** |
+| **合计** | **1024** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1108,6 +1180,19 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 > 路径）。现按两个候选路径探测，恢复运行且全部通过。
 
 ### 死代码清理记录
+
+**2026-12-04（第十三轮，2.5.2，20 套件 1024 断言、ruff、mypy 29 文件全部复验通过）**：
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| 新增 `core/paths.py`（122 行） | `core/paths.py` | `app_root()` / `bundled_data_dir()` / `writable_data_dir()`，冻结后数据目录不可写时退 `%LOCALAPPDATA%` |
+| `_shared_data_dir()` 委托 + 新增 `_read_dirs()` | `block_registry.py` / `data_tables.py` / `protocol_json.py` | 读 = 可写 + 内置只读，写 = 只写可写；源码模式内置目录为 `None`（保持测试隔离） |
+| `sys.path.insert` 加冻结守卫、`--doctor` 冻结走进程内 | `main.py` | 冻结后 `sys.executable tools/doctor.py` 不存在；新增 `--version` |
+| `ROOT` 改用 `app_root()`、`main(argv=None)` | `tools/doctor.py` | 冻结时跳过 agent 冒烟与 `agent/lib` 检查 |
+| 新增 `tools/__init__.py` | `tools/` | 让 mypy 把 `tools.xxx` 与 `tools/xxx.py` 视为同一模块（否则 Source file found twice） |
+| 新增 `MinecraftProxy.spec` / `tools/build_exe.py` / `tools/fetch_seed_data.py` / `requirements-build.txt` | 构建 | onedir 打包唯一入口，产物含 `agent/mc-mirror-agent.jar` 与 `VERSION.txt` |
+| 新增 `.github/workflows/{ci,_build,release}.yml` | CI/CD | ruff+mypy、Windows/Linux × 3.10–3.12 测试矩阵、tag 自动发布 |
+| 新增 `tests/packaging_test.py`（33 断言） | `tests/` | 冻结路径 / doctor 入口 / `--version` / dry-run / spec 是 onedir / 工作流配置 |
 
 **2026-12-04（第十二轮，2.5.1，19 套件 991 断言、ruff、mypy 全部复验通过）**：
 
@@ -1271,7 +1356,9 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（19 套件 / 991 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（20 套件 / 1024 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
+- [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
 - [ ] **文档已阅读理解** — 重点理解第 10 节的坑点
 - [ ] **已知问题已知晓** — 特别是「在线模式不可用」「ViaVersion 不翻译区块负载」
@@ -1350,7 +1437,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-04 实测更新（19 套件 / 991 断言 / mypy 24 文件）
+- [x] 测试与静态检查数字已按 2026-12-04 实测更新（20 套件 / 1024 断言 / mypy 29 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

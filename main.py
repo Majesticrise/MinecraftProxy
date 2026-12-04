@@ -20,9 +20,12 @@ import sys
 from pathlib import Path
 
 # 把程序所在目录加入 sys.path，保证从任意 cwd 运行都能找到 core 包
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# （PyInstaller 冻结后模块已在 sys.path 里，不需要也不应该再插入）
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 以下导入必须在上面的 sys.path 设置之后（否则从其它 cwd 运行会找不到 core）
+from core import __version__  # noqa: E402
 from core.logger import set_global_level, setup_logger  # noqa: E402
 from core.mirror import MirrorServer  # noqa: E402
 from core.proxy import MinecraftProxy  # noqa: E402
@@ -105,6 +108,12 @@ def build_parser():
         "--doctor",
         action="store_true",
         help="一键自检（环境/数据表/端口/agent），检查完退出",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"MinecraftProxy {__version__}",
+        help="显示版本号并退出",
     )
     parser.add_argument(
         "--no-prompt",
@@ -245,11 +254,16 @@ async def run(argv=None):
     no_prompt = args.no_prompt
 
     if args.doctor:
+        extra = ["--smoke"] if args.debug else []
+        if getattr(sys, "frozen", False):
+            # 冻结后 sys.executable 是 exe 本身，跑不了 tools/doctor.py，改为进程内调用
+            from tools.doctor import main as doctor_main
+
+            return doctor_main(extra)
         import subprocess
         result = subprocess.run(
             [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                          "tools", "doctor.py")]
-            + (["--smoke"] if args.debug else []),
+                                          "tools", "doctor.py")] + extra,
         )
         return result.returncode
 

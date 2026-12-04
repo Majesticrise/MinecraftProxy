@@ -23,6 +23,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **多玩家安全** | 进程级共享锁，并发写同一区域文件不会损坏 |
 | **光照保真** | `SkyLight` / `BlockLight` 写入对应 section |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
+| **免安装 exe / 自动构建** | GitHub Actions 自动构建 Windows onedir 免安装包（`MinecraftProxy.exe` + `_internal/`，**非单文件**）与 `mc-mirror-agent.jar`；打 `v*` tag 自动发布到 Release，用户无需装 Python |
 
 ## 支持的版本与服务端
 
@@ -237,6 +238,7 @@ MinecraftProxy/
 │   ├── varint.py           # VarInt / 帧切分
 │   ├── logger.py           # 日志
 │   ├── console.py          # 终端编码兜底（GBK 下 emoji 降级为 ?）
+│   ├── paths.py            # 路径解析（源码 / PyInstaller 冻结两套根目录）
 │   └── data/               # 方块数据表缓存（首次运行自动下载）
 ├── agent/                  # mc-mirror-agent（正版服镜像模式的 javaagent）
 │   ├── src/mcproxy/        # agent 源码（premain + netty 插桩 + 镜像客户端）
@@ -247,7 +249,14 @@ MinecraftProxy/
 │   ├── fixtures/           # 真实服务器抓包固件（ViaVersion 未翻译负载）
 │   └── realdata_test.py    # 真实数据回归
 ├── tools/
-│   └── precheck.py         # 目标服务器预检（协议号 / 可抓取性 / online-mode）
+│   ├── __init__.py         # 使 tools 成为常规包（mypy 模块名一致）
+│   ├── precheck.py         # 目标服务器预检（协议号 / 可抓取性 / online-mode）
+│   ├── doctor.py           # 一键自检
+│   ├── build_exe.py        # 构建 Windows 免安装目录（PyInstaller onedir）
+│   └── fetch_seed_data.py  # 预下载数据表（打包时内嵌离线数据）
+├── MinecraftProxy.spec     # PyInstaller 打包配置（onedir）
+├── requirements-build.txt  # 构建期依赖（仅 PyInstaller，运行时零依赖）
+├── .github/workflows/      # CI/CD：lint / 测试矩阵 / 构建 exe 与 agent / 发布
 └── docs/handoff/           # 对接文档
 ```
 
@@ -293,6 +302,8 @@ python main.py --target mc.example.com --debug
 | `--debug` | 关 | 输出 DEBUG 日志 |
 | `--max-connections` | `8` | 同时允许的客户端连接数上限 |
 | `--no-prompt` | 关 | 不交互提问（适合脚本） |
+| `--doctor` | 关 | 一键自检（环境 / 数据表 / 端口 / JDK / agent），检查完退出 |
+| `--version` | — | 显示版本号并退出 |
 
 按 `Ctrl+C`（或发送 `SIGTERM`）即可优雅退出：程序会先停止接受新连接、
 等待所有正在写入的区块落盘（含 `fsync`），再生成 `level.dat`。
@@ -374,6 +385,59 @@ python main.py --target mc.example.com:25565 --world-dir ./downloaded_world --de
 java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports
 ```
 
+## 构建与发布（CI/CD）
+
+### 本地构建
+
+```bash
+# 1) Windows 免安装目录（onedir，不是单文件）
+pip install -r requirements-build.txt
+python tools/build_exe.py             # 产物: dist/MinecraftProxy/ 与 dist/MinecraftProxy-<版本>-win64.zip
+python tools/build_exe.py --dry-run   # 只打印步骤，不执行
+
+# 2) mc-mirror-agent.jar（需要 JDK 8+；仓库已自带 agent/lib/*.jar）
+cd agent && build.bat       # Windows
+bash agent/build.sh         # Linux / macOS / Git Bash
+```
+
+`tools/build_exe.py` 依次执行：清理 → PyInstaller（`MinecraftProxy.spec`，onedir）→
+复制 `agent/mc-mirror-agent.jar` 到 `dist/MinecraftProxy/agent/` → 写 `VERSION.txt` →
+打 zip → 冒烟（`--version` 与 `--doctor` 必须退出码 0）。
+
+产物结构：
+
+```
+dist/MinecraftProxy/
+├── MinecraftProxy.exe          # 双击或命令行运行，无需 Python
+├── VERSION.txt                 # 版本 / git sha / 构建时间
+├── agent/mc-mirror-agent.jar   # 正版服镜像模式用
+├── core/data/                  # 数据表缓存（首次运行联网下载；不可写时退到 %LOCALAPPDATA%）
+└── _internal/                  # Python 运行时与代码（onedir，勿删）
+```
+
+> 分发时**不要**把目录放进 `Program Files`：数据表默认缓存在 exe 同级的 `core/data`，
+> 不可写时会自动退到 `%LOCALAPPDATA%\MinecraftProxy\data`（`--doctor` 会显示实际位置）。
+> PyInstaller 产物偶尔被杀软误报，可把目录加入信任，或直接用源码运行。
+
+### GitHub Actions
+
+| 工作流 | 触发 | 内容 |
+|---|---|---|
+| `ci.yml` | push 到 `main` / PR / 手动 | `lint`（ruff + mypy）、`test`（Windows + Linux × Python 3.10/3.11/3.12 跑 `run_tests.py`）、`build`（调用 `_build.yml`） |
+| `_build.yml` | 被上面两个工作流调用（`workflow_call`） | `exe`（windows-latest：先 `fetch_seed_data.py` 预取数据表再打包，上传 `MinecraftProxy-win64`）与 `agent`（ubuntu + temurin 17，`jar tf` 校验后上传 `mc-mirror-agent`） |
+| `release.yml` | push `v*` tag | 复用 `_build.yml`，用 `gh release create --generate-notes` 把 zip 与 jar 挂到 Release |
+
+发布流程：
+
+```bash
+# 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
+# 2) 提交后打 tag（tag 只负责触发，产物版本号以 core/__init__.py 为准）
+git tag v2.5.2 && git push origin v2.5.2
+```
+
+`fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
+预取只是让 exe 在离线环境也能直接抓取。
+
 ## 测试
 
 ```bash
@@ -382,7 +446,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 19 个套件共 991 条断言，全部通过：
+当前 20 个套件共 1024 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -404,6 +468,7 @@ python tests/audit.py              # 能力边界审计
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
 | `chunk_dedup_test.py` | 28 | **分阶段重发去重**（完成度计算 / 只允许更高完成度覆盖 / 覆盖后容器内容不丢 / 去重表与容器补丁的内存上限 / 统计口径） |
+| `packaging_test.py` | 33 | **打包与冻结路径**（源码/冻结两套根目录 / 不可写回退 `%LOCALAPPDATA%` / doctor 进程内入口 / `--version` / 构建脚本 dry-run / spec 是 onedir / CI 工作流配置） |
 | `spec_validator.py` | 104 | **独立**规范校验（自写 NBT 读取器，对照真实 1.21.10 世界） |
 
 > 注：`spec_validator.py` 依赖本地金样本数据（真实 1.21.10 世界 + 官方
@@ -413,7 +478,7 @@ python tests/audit.py              # 能力边界审计
 静态检查（可选，需要先 `pip install mypy ruff`）：
 
 ```bash
-mypy core
+python -m mypy core main.py tools tests/spec_validator.py
 ruff check .
 ```
 

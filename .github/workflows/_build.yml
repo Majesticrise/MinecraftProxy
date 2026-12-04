@@ -1,0 +1,72 @@
+name: 构建产物
+
+# 可复用的构建流程：CI 与 Release 都调用它，避免 YAML 复制两份
+on:
+  workflow_call:
+    inputs:
+      retention-days:
+        description: 产物保留天数
+        type: number
+        default: 14
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    name: Windows exe（onedir）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装构建依赖
+        run: pip install -r requirements-build.txt
+
+      - name: 预下载数据表（失败不阻塞）
+        run: python tools/fetch_seed_data.py
+        continue-on-error: true
+
+      - name: 构建 onedir exe（含 agent jar 复制与冒烟）
+        run: python tools/build_exe.py
+
+      - name: 上传 exe 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MinecraftProxy-win64
+          path: |
+            dist/MinecraftProxy-*.zip
+            dist/MinecraftProxy/VERSION.txt
+          retention-days: ${{ inputs.retention-days }}
+
+  agent:
+    name: mc-mirror-agent jar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 构建 agent
+        run: bash agent/build.sh
+
+      - name: 校验 jar 内容
+        run: |
+          set -euo pipefail
+          jar tf agent/mc-mirror-agent.jar | grep -q 'mcproxy/MirrorAgent.class'
+          jar tf agent/mc-mirror-agent.jar | grep -q 'net/bytebuddy/'
+          unzip -p agent/mc-mirror-agent.jar META-INF/MANIFEST.MF | grep -q 'Premain-Class: mcproxy.MirrorAgent'
+          echo "jar 校验通过"
+
+      - name: 上传 agent 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mc-mirror-agent
+          path: agent/mc-mirror-agent.jar
+          retention-days: ${{ inputs.retention-days }}

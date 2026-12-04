@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from .logger import setup_logger
+from .paths import bundled_data_dir, writable_data_dir
 
 logger = setup_logger(__name__)
 
@@ -477,7 +478,11 @@ def find_local_fallback(
     会把地形映射成完全错误的方块（比退化成空气更难察觉）。
     """
     files: list[tuple[int, Path]] = []
-    for directory in (_shared_data_dir(), Path(data_dir)):
+    dirs: list[Path] = []
+    for directory in (*_read_dirs(), Path(data_dir)):
+        if directory not in dirs:
+            dirs.append(directory)
+    for directory in dirs:
         if not directory.exists():
             continue
         try:
@@ -545,7 +550,16 @@ def download_block_data(
 
 def _shared_data_dir() -> Path:
     """模块自带的共享数据目录（下载缓存首选位置，便于跨世界复用）"""
-    return Path(__file__).parent / "data"
+    return writable_data_dir()
+
+
+def _read_dirs() -> list[Path]:
+    """读取数据表的目录顺序：可写缓存目录 -> 随程序分发的只读目录"""
+    dirs = [_shared_data_dir()]
+    bundled = bundled_data_dir()
+    if bundled is not None and bundled not in dirs:
+        dirs.append(bundled)
+    return dirs
 
 
 def find_block_data(
@@ -565,11 +579,10 @@ def find_block_data(
     shared = _shared_data_dir()
     proto = protocol_version if protocol_version is not None else -1
 
-    # 查找顺序: 世界目录 -> 共享数据目录 -> 内置 data 目录
-    candidates = [
-        base / f"blocks_{proto}.json",
-        shared / f"blocks_{proto}.json",
-    ]
+    # 查找顺序: 世界目录 -> 可写缓存目录 -> 随程序分发的内置目录
+    candidates = [base / f"blocks_{proto}.json"]
+    for directory in _read_dirs():
+        candidates.append(directory / f"blocks_{proto}.json")
     for path in candidates:
         if path.exists():
             return path

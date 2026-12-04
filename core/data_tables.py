@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .block_registry import PRISMARINE_VERSION_DIRS
 from .logger import setup_logger
+from .paths import bundled_data_dir, writable_data_dir
 
 logger = setup_logger(__name__)
 
@@ -32,7 +33,16 @@ _RESOURCE_NAMES = {"items": "物品", "entities": "实体"}
 
 
 def _shared_data_dir() -> Path:
-    return Path(__file__).parent / "data"
+    return writable_data_dir()
+
+
+def _read_dirs() -> list[Path]:
+    """读取顺序：可写缓存目录 -> 随程序分发的只读目录"""
+    dirs = [_shared_data_dir()]
+    bundled = bundled_data_dir()
+    if bundled is not None and bundled not in dirs:
+        dirs.append(bundled)
+    return dirs
 
 
 def _candidate_dirs(protocol_version: int | None) -> list[str]:
@@ -62,8 +72,10 @@ def load_name_map(
     proto = protocol_version if protocol_version is not None else -1
 
     # 1) 精确版本的本地缓存（items_<proto>.json / entities_<proto>.json）
-    exact = shared / f"{resource}_{proto}.json"
-    if exact.exists():
+    for directory in _read_dirs():
+        exact = directory / f"{resource}_{proto}.json"
+        if not exact.exists():
+            continue
         try:
             return _load_file(exact, resource)
         except Exception as exc:
@@ -82,20 +94,25 @@ def load_name_map(
                 mapping = _parse_prismarine(json.loads(raw.decode("utf-8")), resource)
                 if not mapping:
                     continue
-                exact.parent.mkdir(parents=True, exist_ok=True)
-                with open(exact, "w", encoding="utf-8") as fh:
-                    json.dump(mapping, fh, ensure_ascii=False)
+                dest = shared / f"{resource}_{proto}.json"
+                try:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with open(dest, "w", encoding="utf-8") as fh:
+                        json.dump(mapping, fh, ensure_ascii=False)
+                except OSError as exc:
+                    logger.debug(f"缓存 {dest} 失败: {exc}")
                 logger.info(f"{resource} 数据表: {len(mapping)} 项 [来源: {ver}]")
                 return mapping
             except Exception as exc:
                 logger.debug(f"下载 {url} 失败: {exc}")
 
     # 3) 任意已有的本地缓存（映射大体稳定，邻近版本远好于丢弃）
-    for path in sorted(shared.glob(f"{resource}_*.json")):
-        try:
-            return _load_file(path, resource)
-        except Exception:
-            continue
+    for directory in _read_dirs():
+        for path in sorted(directory.glob(f"{resource}_*.json")):
+            try:
+                return _load_file(path, resource)
+            except Exception:
+                continue
 
     logger.warning(f"未找到 {resource} 数据表（容器/实体内容将退化）")
     return {}

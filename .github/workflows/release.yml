@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: 构建产物
+    uses: ./.github/workflows/_build.yml
+    with:
+      retention-days: 7
+
+  release:
+    name: 发布 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 查看构建版本
+        run: find artifacts -name VERSION.txt -print -exec cat {} \;
+
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp artifacts/MinecraftProxy-win64/*.zip dist/
+          cp artifacts/mc-mirror-agent/mc-mirror-agent.jar dist/
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "MinecraftProxy ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag \
+            dist/*.zip dist/mc-mirror-agent.jar

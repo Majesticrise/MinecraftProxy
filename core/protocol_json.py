@@ -95,8 +95,8 @@ def download_protocol_json(
 
     base = Path(data_dir)
     shared = _shared_data_dir()
-    for candidate in (shared / f"protocol_{protocol_version}.json",
-                      base / f"protocol_{protocol_version}.json"):
+    for directory in (*_read_dirs(), base):
+        candidate = directory / f"protocol_{protocol_version}.json"
         if candidate.exists():
             return _load_file(candidate)
     if not allow_download:
@@ -144,6 +144,17 @@ def _load_file(path: Path) -> dict[str, Any] | None:
 def _shared_data_dir() -> Path:
     from .block_registry import _shared_data_dir as block_shared_dir
     return block_shared_dir()
+
+
+def _read_dirs() -> list[Path]:
+    """读取顺序：可写缓存目录 -> 随程序分发的只读目录"""
+    from .paths import bundled_data_dir
+
+    dirs = [_shared_data_dir()]
+    bundled = bundled_data_dir()
+    if bundled is not None and bundled not in dirs:
+        dirs.append(bundled)
+    return dirs
 
 
 # --------------------------------------------------------------------------

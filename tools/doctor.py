@@ -16,9 +16,13 @@ import socket
 import subprocess
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if not getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from core.paths import app_root, bundled_data_dir, writable_data_dir  # noqa: E402
+
+# 程序根目录：源码运行时是项目根，打包后是 exe 所在目录
+ROOT = str(app_root())
 
 OK, WARN, FAIL = "OK", "WARN", "FAIL"
 ICONS = {OK: "[OK]  ", WARN: "[警告]", FAIL: "[失败]"}
@@ -41,7 +45,15 @@ def check_python() -> None:
 
 def check_data_tables() -> None:
     import glob
-    tables = glob.glob(os.path.join(ROOT, "core", "data", "blocks_*.json"))
+
+    dirs: list[str] = [str(writable_data_dir())]
+    bundled = bundled_data_dir()
+    if bundled is not None and str(bundled) not in dirs:
+        dirs.append(str(bundled))
+
+    tables: list[str] = []
+    for directory in dirs:
+        tables.extend(glob.glob(os.path.join(directory, "blocks_*.json")))
     if tables:
         record(OK, f"方块数据表已缓存（{len(tables)} 个版本）")
     else:
@@ -81,6 +93,9 @@ def check_agent() -> None:
     else:
         record(WARN, "mc-mirror-agent.jar 不存在",
                "抓正版服需要：cd agent && build.bat（或 bash build.sh）")
+    if getattr(sys, "frozen", False):
+        # 打包版只随附 fat jar（byte-buddy 已内嵌），没有 agent/lib 目录
+        return
     lib = os.path.join(ROOT, "agent", "lib", "byte-buddy.jar")
     if os.path.exists(lib):
         record(OK, "agent 依赖（byte-buddy）在位")
@@ -106,6 +121,11 @@ def check_smoke() -> None:
     if not os.path.exists(jar):
         record(FAIL, "冒烟跳过：agent 未构建")
         return
+    if getattr(sys, "frozen", False):
+        # 打包后没有 agent/test/run_smoke.py，也不该再起 Python 子进程
+        record(WARN, "冒烟测试仅在源码运行可用",
+               "打包版请在源码目录执行 python agent/test/run_smoke.py")
+        return
     r = subprocess.run([sys.executable, os.path.join(ROOT, "agent", "test", "run_smoke.py")],
                        capture_output=True, timeout=120)
     tail = (r.stdout or b"").decode("utf-8", errors="replace").strip().splitlines()
@@ -116,13 +136,13 @@ def check_smoke() -> None:
         record(FAIL, "agent 链路冒烟失败", summary or "运行 python agent/test/run_smoke.py 查看详情")
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     from core.console import safe_console
 
     safe_console()
     parser = argparse.ArgumentParser(description="MinecraftProxy 一键自检")
     parser.add_argument("--smoke", action="store_true", help="追加 agent 链路冒烟测试")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     print("\n=== MinecraftProxy 自检 ===\n")
     check_python()
