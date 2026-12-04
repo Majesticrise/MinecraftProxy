@@ -29,6 +29,17 @@ SPEC = ROOT / "MinecraftProxy.spec"
 AGENT_JAR = ROOT / "agent" / "mc-mirror-agent.jar"
 
 
+def _ensure_console() -> None:
+    """CI 的 Windows runner 是 cp1252：中文输出不能崩（与入口一致）"""
+    sys.path.insert(0, str(ROOT))
+    try:
+        from core.console import safe_console
+
+        safe_console()
+    finally:
+        sys.path.pop(0)
+
+
 def _version() -> str:
     sys.path.insert(0, str(ROOT))
     try:
@@ -145,6 +156,7 @@ def _smoke() -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _ensure_console()
     parser = argparse.ArgumentParser(description="构建 MinecraftProxy 免安装目录")
     parser.add_argument("--dry-run", action="store_true", help="只打印步骤，不执行")
     parser.add_argument("--no-smoke", action="store_true", help="跳过构建后的冒烟")

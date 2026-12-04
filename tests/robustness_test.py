@@ -623,6 +623,90 @@ def test_gbk_console_output():
     check("precheck --help 在 GBK 下退出码 0", help_proc.returncode == 0)
 
 
+def test_console_encoding_fallback():
+    """非中文控制台（cp1252）应切到 UTF-8；cp936 只降级 emoji（core.console 两级兜底）"""
+    import sys as _sys
+
+    from core.console import safe_console
+
+    class _FakeStream:
+        def __init__(self, encoding):
+            self.encoding = encoding
+            self.calls = []
+
+        def reconfigure(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            if "encoding" in kwargs:
+                self.encoding = kwargs["encoding"]
+
+    old_out, old_err = _sys.stdout, _sys.stderr
+    cp1252_out, cp1252_err = _FakeStream("cp1252"), _FakeStream("cp1252")
+    try:
+        _sys.stdout, _sys.stderr = cp1252_out, cp1252_err
+        safe_console()
+    finally:
+        _sys.stdout, _sys.stderr = old_out, old_err
+    check(f"cp1252 控制台切到 UTF-8（实际 {cp1252_out.calls}）",
+          cp1252_out.calls == [{"encoding": "utf-8", "errors": "replace"}])
+    check("cp1252 的 stderr 同步切换",
+          cp1252_err.calls == [{"encoding": "utf-8", "errors": "replace"}])
+
+    gbk, utf8 = _FakeStream("cp936"), _FakeStream("utf-8")
+    try:
+        _sys.stdout, _sys.stderr = gbk, utf8
+        safe_console()
+    finally:
+        _sys.stdout, _sys.stderr = old_out, old_err
+    check(f"cp936 不切编码，只降级 emoji（实际 {gbk.calls}）",
+          gbk.calls == [{"errors": "replace"}])
+    check(f"已是 UTF-8 的流不做任何改动（实际 {utf8.calls}）", utf8.calls == [])
+
+
+def test_run_tests_cp1252():
+    """CI 的 Windows runner 是 cp1252：run_tests.py 自身不能因打印中文而崩"""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"   # 模拟 GitHub Actions 的 Windows runner
+    env.pop("PYTHONUTF8", None)
+
+    proc = subprocess.run(
+        [sys.executable, os.path.join(root, "run_tests.py"), "__no_such_suite__"],
+        cwd=root, env=env, capture_output=True, timeout=120,
+    )
+    err = proc.stderr.decode("utf-8", errors="replace")
+    out = proc.stdout.decode("utf-8", errors="replace")
+    check(f"cp1252 下 run_tests.py 不抛 UnicodeEncodeError（stderr {err.strip()[:80]!r}）",
+          "UnicodeEncodeError" not in err)
+    check("cp1252 下 run_tests.py 退出码 1（无匹配套件）", proc.returncode == 1)
+    check(f"cp1252 下中文提示按 UTF-8 输出（stdout {out.strip()[:80]!r}）",
+          "未找到匹配" in out)
+
+
+def test_ci_entry_points_cp1252():
+    """CI 直接调用的工具（build_exe / fetch_seed_data）在 cp1252 控制台下不能崩"""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252"   # GitHub Actions 的 Windows runner
+    env.pop("PYTHONUTF8", None)
+
+    for script, args in (("tools/build_exe.py", ["--dry-run"]),
+                         ("tools/fetch_seed_data.py", ["--dry-run"])):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(root, script)] + args,
+            cwd=root, env=env, capture_output=True, timeout=180,
+        )
+        err = proc.stderr.decode("utf-8", errors="replace")
+        out = proc.stdout.decode("utf-8", errors="replace")
+        check(f"{script} 在 cp1252 下不崩（rc={proc.returncode}）",
+              "UnicodeEncodeError" not in err and "Traceback" not in err)
+        check(f"{script} 在 cp1252 下中文输出可读",
+              ("数据目录" in out) or ("构建" in out))
+
+
 if __name__ == "__main__":
     test_varint_negative()
     test_track_write_drain()
@@ -637,6 +721,9 @@ if __name__ == "__main__":
     test_run_shutdown_path()
     test_client_disconnect_ends_session()
     test_gbk_console_output()
+    test_console_encoding_fallback()
+    test_run_tests_cp1252()
+    test_ci_entry_points_cp1252()
 
     print(f"\n===== 结果: {PASS} 通过, {FAIL} 失败 =====")
     raise SystemExit(1 if FAIL else 0)

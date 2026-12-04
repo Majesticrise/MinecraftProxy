@@ -35,7 +35,7 @@
 > **五、新增 `tests/packaging_test.py`（33 断言）**：monkeypatch `sys.frozen` /
 > `sys.executable` / `sys._MEIPASS` 验证三套路径、不可写回退、doctor 进程内入口、
 > `--version`、`build_exe --dry-run`、spec 是 onedir、三个工作流配置。
-> 套件总数 19 → 20，断言 991 → 1024。
+> 套件总数 19 → 20，断言 991 → 1035（含本次 cp1252 修复新增 11 条）。
 >
 > **自 2026-12-04 起的修订（第十二轮：容器内容不因覆盖丢失 + 预检/编码缺陷）**：
 >
@@ -144,7 +144,7 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：20 套件 **1024 断言**全通过（第十二轮复验）；
+> **六、发布前自检（第十一轮）**：20 套件 **1035 断言**全通过（第十二轮复验）；
 > mypy **29 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
@@ -294,7 +294,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（20 套件 1024 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（20 套件 1035 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -433,10 +433,10 @@ MinecraftProxy/
 | `core/paths.py` | 新增 | 冻结/源码两套根目录（内置只读数据 + 可写数据目录） | 122 |
 | `tools/precheck.py` | 新增 | 目标服务器预检 | 340 |
 | `tools/doctor.py` | 新增 | 环境自检（含冻结适配） | 175 |
-| `tools/build_exe.py` | 新增 | 构建 onedir exe + zip + 冒烟 | 181 |
-| `tools/fetch_seed_data.py` | 新增 | CI 预取数据表 | 67 |
+| `tools/build_exe.py` | 新增 | 构建 onedir exe + zip + 冒烟 | 193 |
+| `tools/fetch_seed_data.py` | 新增 | CI 预取数据表（`--dry-run` 只打印计划） | 75 |
 | `MinecraftProxy.spec` | 新增 | PyInstaller onedir 规格 | 75 |
-| `run_tests.py` | 新增 | 统一测试入口（20 套件） | 79 |
+| `run_tests.py` | 新增 | 统一测试入口（20 套件） | 87 |
 | `core/logger.py` | 修改 | 新增 `set_global_level()` | 71 |
 | `core/__init__.py` | 新增 | 仅存放 `__version__` | 10 |
 
@@ -912,7 +912,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（20 套件 / 1024 断言）
+python run_tests.py           # 预期：全部测试通过（20 套件 / 1035 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -990,7 +990,7 @@ tests/
 ├── usability_test.py        373 行  # 导出世界可用性（核心验收）
 ├── multiversion_test.py     854 行  # 多版本（1.8.9 / 1.9~1.12.2 / 1.16.5 / 1.17 / 1.18.2）
 ├── version_dispatch_test.py 103 行  # 版本分派（家族 / 几何 / 维度 / precheck 判定）
-├── robustness_test.py       642 行  # 健壮性（负数 VarInt / 落盘 / 内存 / 会话终止 / GBK 编码兜底）
+├── robustness_test.py       729 行  # 健壮性（负数 VarInt / 落盘 / 内存 / 会话终止 / GBK 降级 / cp1252 切 UTF-8）
 ├── realdata_test.py         192 行  # 真实抓包回归（ViaVersion 未翻译负载）
 ├── biome_test.py            440 行  # 生物群系识别（旧版数字表 / 网络注册表 / 降采样）
 ├── onlinemode_test.py       149 行  # 正版服检测（Encryption Request / agent 安装提示）
@@ -1029,7 +1029,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **1024 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1035 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -1041,7 +1041,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `usability_test.py` | 91 | ✅ 0 失败 |
 | `multiversion_test.py` | 144 | ✅ 0 失败 |
 | `version_dispatch_test.py` | 36 | ✅ 0 失败 |
-| `robustness_test.py` | 74 | ✅ 0 失败 |
+| `robustness_test.py` | 85 | ✅ 0 失败 |
 | `realdata_test.py` | 56 | ✅ 0 失败 |
 | `biome_test.py` | 97 | ✅ 0 失败 |
 | `onlinemode_test.py` | 16 | ✅ 0 失败 |
@@ -1053,7 +1053,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `chunk_dedup_test.py` | 28 | ✅ 0 失败 |
 | `packaging_test.py` | 33 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **1024** | **0 失败** |
+| **合计** | **1035** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1181,7 +1181,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
-**2026-12-04（第十三轮，2.5.2，20 套件 1024 断言、ruff、mypy 29 文件全部复验通过）**：
+**2026-12-04（第十三轮，2.5.2，20 套件 1035 断言、ruff、mypy 29 文件全部复验通过）**：
 
 | 改动 | 位置 | 说明 |
 |---|---|---|
@@ -1193,12 +1193,16 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | 新增 `MinecraftProxy.spec` / `tools/build_exe.py` / `tools/fetch_seed_data.py` / `requirements-build.txt` | 构建 | onedir 打包唯一入口，产物含 `agent/mc-mirror-agent.jar` 与 `VERSION.txt` |
 | 新增 `.github/workflows/{ci,_build,release}.yml` | CI/CD | ruff+mypy、Windows/Linux × 3.10–3.12 测试矩阵、tag 自动发布 |
 | 新增 `tests/packaging_test.py`（33 断言） | `tests/` | 冻结路径 / doctor 入口 / `--version` / dry-run / spec 是 onedir / 工作流配置 |
+| `safe_console()` 增加 UTF-8 切换层 | `core/console.py` | CI 的 Windows runner 是 cp1252（连中文都编不出）：先试切 UTF-8，切不动才降级为 `?`；cp936 行为不变 |
+| `tools/build_exe.py` / `tools/fetch_seed_data.py` 接入 `safe_console()` | `tools/` | 这两个脚本在 CI 里被直接执行，原来打印中文同样会崩 |
+| `run_tests.py` 先兜底再派生 `PYTHONIOENCODING` | `run_tests.py` | 修复 CI 上 `print(f"  {title}")` 抛 `UnicodeEncodeError`；子进程编码随切换后的控制台 |
+| 新增 11 条断言 | `tests/robustness_test.py` | 假流验证 cp1252→UTF-8 / cp936→`?` / UTF-8 不动；子进程复现 CI 场景（rc=1、无 traceback、中文可读） |
 
 **2026-12-04（第十二轮，2.5.1，19 套件 991 断言、ruff、mypy 全部复验通过）**：
 
 | 改动 | 位置 | 说明 |
 |---|---|---|
-| 新增 `core/console.py`（47 行） | `core/console.py` | `safe_console()`：GBK 控制台下把 emoji 降级为 `?`，入口统一调用 |
+| 新增 `core/console.py`（64 行，含 cp1252 层） | `core/console.py` | `safe_console()`：cp1252 等控制台切 UTF-8；cp936 下把 emoji 降级为 `?`，入口统一调用 |
 | 新增 `AnvilWriter.read_modify_write()` | `core/chunk_extractor.py` | 持锁「读回 → 改 → 写回」，容器补丁不再与区块写入交错 |
 | `_save_external_chunk` → `_save_external_chunk_locked` | `core/chunk_extractor.py` | 去重内部取锁，避免 `save_chunk` 包装后自锁死锁 |
 | `_pending_containers` → `_container_patches` | `core/chunk_extractor.py` | 补丁持久化并幂等重放，覆盖写入不再丢容器内容（上限 4096，FIFO） |
@@ -1356,7 +1360,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（20 套件 / 1024 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（20 套件 / 1035 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
 - [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
@@ -1437,7 +1441,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-04 实测更新（20 套件 / 1024 断言 / mypy 29 文件）
+- [x] 测试与静态检查数字已按 2026-12-04 实测更新（20 套件 / 1035 断言 / mypy 29 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

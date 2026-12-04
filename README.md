@@ -209,10 +209,12 @@ python main.py --mirror-port 25566 --world-dir ./downloaded_world
 python --version    # 需 >= 3.10
 ```
 
-> 终端编码：Windows 默认 GBK（cp936）无法表示 ✅/❌/⚠️，直接 `print` 会抛
-> `UnicodeEncodeError`。入口（`main.py` / `tools/precheck.py` / `tools/doctor.py`）
-> 都会先调用 `core.console.safe_console()`，把无法编码的字符降级为 `?`；
-> `python run_tests.py` 也会把子进程输出编码对齐到当前控制台。
+> 终端编码：`core.console.safe_console()` 分两级兜底，任何控制台都不会因编码崩溃——
+> 连中文都编不出的控制台（如英文 Windows、GitHub Actions 的 Windows runner，
+> cp1252）自动切到 UTF-8；能编中文但编不出 ✅/❌/⚠️ 的（中文 Windows 的 cp936）
+> 只把无法编码的字符降级为 `?`，中文保持可读。入口（`main.py` / `tools/precheck.py` / `tools/doctor.py` /
+> `tools/build_exe.py` / `tools/fetch_seed_data.py` / `run_tests.py`）都会先调用它，
+> 再据此把子进程的 `PYTHONIOENCODING` 对齐到当前控制台。
 
 ## 目录结构
 
@@ -446,7 +448,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 20 个套件共 1024 条断言，全部通过：
+当前 20 个套件共 1035 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -458,7 +460,7 @@ python tests/audit.py              # 能力边界审计
 | `usability_test.py` | 91 | 导出世界可用性（含区块顶层键 / 生物群系调色板类型 / level.dat 结构） |
 | `multiversion_test.py` | 144 | 1.8 / **1.9–1.12.2（跨 long 位打包 / 直接模式 / 包内方块实体 / 探测 / 完整会话含切维度）** / 1.16.5 / 1.17 / 1.18.2（含 Map Chunk Bulk） |
 | `version_dispatch_test.py` | 36 | 版本分派（家族 / 几何 / 维度 / 预检工具的支持区间判定） |
-| `robustness_test.py` | 74 | 负数 VarInt / 落盘 / 内存上限 / 网络 / 信号 / 客户端断开即结束 / GBK 控制台编码兜底 |
+| `robustness_test.py` | 85 | 负数 VarInt / 落盘 / 内存上限 / 网络 / 信号 / 客户端断开即结束 / 控制台编码兜底（GBK 降级、cp1252 切 UTF-8、run_tests 不崩） |
 | `realdata_test.py` | 56 | 真实抓包（ViaVersion 未翻译负载）/ 1.21.9 精确表 |
 | `biome_test.py` | 97 | **生物群系识别**（1.8 / 1.16 数字表 / 1.18+ 网络注册表 / 降采样 / 归一化） |
 | `onlinemode_test.py` | 16 | **正版服检测**（Encryption Request 探测 / 精确表别名 / agent 安装提示 / 镜像模式不告警） |

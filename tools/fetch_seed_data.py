@@ -5,7 +5,8 @@
 用户拿到的 exe 在离线环境也能直接抓取；失败一律跳过，绝不阻塞构建。
 
 用法:
-    python tools/fetch_seed_data.py
+    python tools/fetch_seed_data.py              # 实际下载
+    python tools/fetch_seed_data.py --dry-run    # 只打印计划（不联网）
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.block_registry import download_block_data  # noqa: E402
+from core.console import safe_console  # noqa: E402
 from core.paths import writable_data_dir  # noqa: E402
 from core.protocol_json import PROTOCOL_JSON_DIRS, download_protocol_json  # noqa: E402
 
@@ -26,10 +28,16 @@ BLOCK_PROTOCOLS = (760, 766, 770, 773, 777)
 PROTOCOL_PROTOCOLS = (760, 766, 770, 773)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    safe_console()   # CI 的 Windows runner 是 cp1252，中文输出不能崩
+    dry_run = "--dry-run" in (argv if argv is not None else sys.argv[1:])
     data_dir = writable_data_dir()
-    data_dir.mkdir(parents=True, exist_ok=True)
     print(f"数据目录: {data_dir}")
+    if dry_run:
+        print(f"  [dry-run] 将预取 blocks_{' / blocks_'.join(map(str, BLOCK_PROTOCOLS))}")
+        print(f"  [dry-run] 将预取 protocol_{' / protocol_'.join(map(str, PROTOCOL_PROTOCOLS))}")
+        return 0
+    data_dir.mkdir(parents=True, exist_ok=True)
 
     ready = 0
     failed: list[str] = []
@@ -64,4 +72,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
