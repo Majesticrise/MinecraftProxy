@@ -22,6 +22,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **多维度** | 主世界、下界、末地、以及模组自定义维度各自独立目录 |
 | **多玩家安全** | 进程级共享锁，并发写同一区域文件不会损坏 |
 | **光照保真** | `SkyLight` / `BlockLight` 写入对应 section |
+| **方块实体更新** | 区块发出后改动的告示牌文字、置物架（Shelf，1.21.9，可放 3 格物品）等方块实体，由 `Block Entity Data` 包按坐标合并回区块（去重 / 缺 `id` 自动继承 / 按维度隔离），会话收尾兜底写盘 |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
 | **免安装 exe / 自动构建** | GitHub Actions 自动构建 Windows onedir 免安装包（`MinecraftProxy.exe` + `_internal/`，**非单文件**）与 `mc-mirror-agent.jar`；打 `v*` tag 自动发布到 Release，用户无需装 Python |
 
@@ -434,7 +435,7 @@ dist/MinecraftProxy/
 ```bash
 # 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
 # 2) 提交后打 tag（tag 必须与 __version__ 相同，否则 release job 直接失败）
-git tag v2.5.4 && git push origin v2.5.4
+git tag v2.5.5 && git push origin v2.5.5
 ```
 
 `fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
@@ -448,7 +449,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 20 个套件共 1042 条断言，全部通过：
+当前 21 个套件共 1067 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -465,7 +466,8 @@ python tests/audit.py              # 能力边界审计
 | `biome_test.py` | 97 | **生物群系识别**（1.8 / 1.16 数字表 / 1.18+ 网络注册表 / 降采样 / 归一化） |
 | `onlinemode_test.py` | 16 | **正版服检测**（Encryption Request 探测 / 精确表别名 / agent 安装提示 / 镜像模式不告警） |
 | `mirror_test.py` | 16 | **镜像模式**（协议 magic / 登录链端到端 / 真实固件落盘 / STATUS 静默） |
-| `extracapture_test.py` | 53 | **附加捕获**（容器三格式解析与两条合并路径 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
+| `extracapture_test.py` | 58 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
+| `blockentity_update_test.py` | 20 | **方块实体更新**（同坐标去重 / 缺 id 继承 / 空 NBT 忽略 / 已落盘区块读改写 / 会话收尾兜底 / 展示框 Facing 与 ItemRotation） |
 | `protosession_test.py` | 48 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
@@ -522,8 +524,11 @@ ruff check .
 - **双箱拆分的小限制**：1.13+ 按方块状态的 `type` 属性精确拆分左右半格；
   1.9 ~ 1.12.2 的旧版导出不含该属性，按「坐标小的半格拿前 27 格」的确定规则拆分，
   两半内容有一半概率对调（内容不丢，仅顺序）
+- **告示牌文字 / 置物架内容以「最后一次看到」为准**：导出前对告示牌改字、往
+  Shelf 里放/取物品，只要发生在抓取期间就会合并进区块；更新包通常不带 `id`，
+  按同坐标已有实体继承（无实体可继承的更新会被丢弃并记 debug 日志）
 - **实体是「看到过的快照」**：类型/坐标/朝向/UUID（1.13+）+ 装备（HandItems/
-  ArmorItems）+ 生物血量 + 展示框内容（装备与元数据需要该版本的 protocol.json，
+  ArmorItems）+ 生物血量 + 展示框内容与朝向（Facing/ItemRotation）（装备与元数据需要该版本的 protocol.json，
   目前覆盖 36 个正式版本；777/26.3 无独立数据目录，用 26.1）；已离开视野的实体若未收到
   销毁包会留在快照里
 - **地图画需要对应 mod/指令取出查看**：导出的 `data/map_<id>.dat` 可用

@@ -730,6 +730,51 @@ class ChunkExtractor:
             x >> 4, z >> 4, dimension, mutate
         )
 
+    async def apply_block_entity_updates(
+        self,
+        dimension: Any,
+        chunk_x: int,
+        chunk_z: int,
+        entities: list[dict[str, Any]],
+    ) -> bool:
+        """把若干条方块实体更新合并进已落盘的区块（原子读改写）。
+
+        区块尚未落盘（或该维度没写过）时返回 False，由调用方暂存到
+        下次该区块发出时再合并。
+        """
+        if not entities:
+            return True
+        if (dimension, chunk_x, chunk_z) not in self._saved_keys:
+            return False
+
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict):
+                return None
+            if not _merge_block_entities_into_root(root, entities):
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate)
+
+    async def update_block_entity(
+        self,
+        dimension: Any,
+        x: int,
+        y: int,
+        z: int,
+        nbt_value: dict[str, Any] | None,
+    ) -> bool:
+        """单条方块实体更新（NBT 不含 id 时按同坐标已有实体继承）"""
+        return await self.apply_block_entity_updates(
+            dimension, x >> 4, z >> 4,
+            [{"x": x, "y": y, "z": z, "nbt": nbt_value}],
+        )
+
     def _apply_container_patches(
         self, dimension: Any, chunk_x: int, chunk_z: int, compressed: bytes
     ) -> bytes:
@@ -906,6 +951,58 @@ def _merge_items_into_root(root: dict, x: int, y: int, z: int, items: list) -> b
         "Items": nbt.List(nbt.TAG_COMPOUND, items),
     }))
     return True
+
+
+def _merge_block_entities_into_root(
+    root: dict, entities: list[dict[str, Any]]
+) -> bool:
+    """把方块实体更新按坐标写进区块根标签（就地修改，返回是否有改动）。
+
+    * 已有同坐标条目：整条替换（NBT 缺失 id 时继承旧 id）；
+    * 没有条目：仅当 NBT 带 id 才补建（新方块实体必须能自描述类型）。
+    """
+    entities_list = root.get("block_entities")
+    if not isinstance(entities_list, nbt.List):
+        return False
+    index: dict[tuple[int, int, int], int] = {}
+    for position, entry in enumerate(entities_list):
+        try:
+            index[(int(entry.get("x")), int(entry.get("y")),
+                   int(entry.get("z")))] = position
+        except (TypeError, ValueError):
+            continue
+    changed = False
+    for entity in entities:
+        nbt_value = entity.get("nbt")
+        if not isinstance(nbt_value, dict):
+            continue
+        try:
+            x, y, z = int(entity["x"]), int(entity["y"]), int(entity["z"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        entry = dict(nbt_value)
+        found = index.get((x, y, z))
+        if found is None:
+            if "id" not in entry:
+                continue
+            entry.setdefault("x", nbt.Int(x))
+            entry.setdefault("y", nbt.Int(y))
+            entry.setdefault("z", nbt.Int(z))
+            entities_list.append(entry)
+            index[(x, y, z)] = len(entities_list) - 1
+        else:
+            old = entities_list[found]
+            if "id" not in entry:
+                old_id = old.get("id") if isinstance(old, dict) else None
+                if old_id is None:
+                    continue
+                entry["id"] = old_id
+            entry.setdefault("x", nbt.Int(x))
+            entry.setdefault("y", nbt.Int(y))
+            entry.setdefault("z", nbt.Int(z))
+            entities_list[found] = entry
+        changed = True
+    return changed
 
 
 def _reslot(items: list) -> None:

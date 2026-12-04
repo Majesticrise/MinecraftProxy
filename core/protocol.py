@@ -285,8 +285,10 @@ class ProtocolParser:
         # 区块线格式家族（legacy / flattened / modern），由协议版本决定
         self.chunk_family: str = "modern"
 
-        # 缓存
-        self.pending_block_entities: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        # 缓存：还没合并进区块的方块实体更新（键带维度名，跨维度不会串）
+        self.pending_block_entities: dict[
+            tuple[str, int, int], list[dict[str, Any]]
+        ] = {}
 
         # 回调
         self.on_chunk_complete: Callable[[ChunkData, Any], Any] | None = None
@@ -956,7 +958,7 @@ class ProtocolParser:
             payload, protocol_version=self.protocol_version)
         if entity is None:
             return
-        key = (entity["chunk_x"], entity["chunk_z"])
+        key = (self.dimension_name, entity["chunk_x"], entity["chunk_z"])
         bucket = self.pending_block_entities.setdefault(key, [])
         if len(bucket) < MAX_PENDING_ENTITIES_PER_CHUNK:
             bucket.append(entity)
@@ -975,7 +977,7 @@ class ProtocolParser:
         if coords is None:
             return
         chunk_x, chunk_z = coords
-        self.pending_block_entities.pop((chunk_x, chunk_z), None)
+        # 不丢弃 pending：区块可能在会话末尾才被重发，或靠 finalize 兜底补写
         logger.debug(f"区块被卸载: ({chunk_x}, {chunk_z})")
 
     def _on_disconnect(self, payload: bytes) -> None:
@@ -1191,6 +1193,9 @@ class ProtocolParser:
                     world_dir, self.data_version, extractor.save_entity_chunk)
             except Exception as exc:
                 logger.error(f"实体快照写盘失败: {exc}")
+        # 还没等到区块重发的方块实体更新：直接合并进已落盘的区块
+        if self.pending_block_entities and extractor is not None:
+            await self._flush_pending_block_entities(extractor)
         if self.player_pos is not None:
             extractor.spawn = (
                 int(self.player_pos[0]), int(self.player_pos[1]), int(self.player_pos[2]))
@@ -1203,27 +1208,28 @@ class ProtocolParser:
         if summary:
             logger.warning(summary)
 
+    async def _flush_pending_block_entities(self, extractor) -> None:
+        """会话收尾：把还没等到区块重发的方块实体更新合并进已落盘区块"""
+        pending = self.pending_block_entities
+        self.pending_block_entities = {}
+        written = 0
+        for (dimension, chunk_x, chunk_z), entries in pending.items():
+            try:
+                if await extractor.apply_block_entity_updates(
+                        dimension, chunk_x, chunk_z, entries):
+                    written += 1
+            except Exception as exc:
+                logger.debug(
+                    f"方块实体更新写盘失败 ({chunk_x}, {chunk_z}): {exc}")
+        if written:
+            logger.info(f"方块实体更新: 已补写 {written} 个区块")
+
     # ------------------------------------------------------------ 区块输出
     def _emit_chunk(self, parsed: ParsedChunk) -> None:
-        key = (parsed.x, parsed.z)
+        key = (self.dimension_name, parsed.x, parsed.z)
         pending = self.pending_block_entities.pop(key, [])
-
-        block_entities: list[dict[str, Any]] = []
-        for entity in list(parsed.block_entities) + list(pending):
-            if "x" in entity:
-                x, y, z = entity["x"], entity["y"], entity["z"]
-            else:
-                x = parsed.x * 16 + entity.get("local_x", 0)
-                y = entity.get("y", 0)
-                z = parsed.z * 16 + entity.get("local_z", 0)
-            block_entities.append({
-                "x": x,
-                "y": y,
-                "z": z,
-                "type_id": entity.get("type_id", -1),
-                "nbt": entity.get("nbt"),
-                "nbt_bytes": entity.get("nbt_bytes", b""),
-            })
+        block_entities = _merge_block_entities(
+            list(parsed.block_entities), pending, parsed.x, parsed.z)
 
         try:
             parsed.block_entities = block_entities
@@ -1273,3 +1279,62 @@ class ProtocolParser:
             f"({self.section_count} 节, 最低节 Y={self.min_section_y}, DataVersion={self.data_version})"
         )
         return "\n".join(parts)
+
+
+def _merge_block_entities(
+    parsed_entities: list[dict[str, Any]],
+    pending_entities: list[dict[str, Any]],
+    chunk_x: int,
+    chunk_z: int,
+) -> list[dict[str, Any]]:
+    """把区块包里的方块实体与后续 Block Entity Data 更新按坐标合并。
+
+    * 同一坐标以后到的更新为准（服务端重发的就是最新状态）；
+    * 更新包通常不带 `id`（类型在包里单独给），从同坐标已有实体继承；
+    * 空 NBT 的更新视为「无变化」，不覆盖已有实体；
+    * 既无 `id` 又无同坐标实体可继承 -> 丢弃（写进区块也不合法）。
+    """
+    merged: dict[tuple[int, int, int], dict[str, Any]] = {}
+
+    def coords(entity: dict[str, Any]) -> tuple[int, int, int]:
+        if "x" in entity:
+            return int(entity["x"]), int(entity["y"]), int(entity["z"])
+        return (
+            chunk_x * 16 + int(entity.get("local_x", 0)),
+            int(entity.get("y", 0)),
+            chunk_z * 16 + int(entity.get("local_z", 0)),
+        )
+
+    for entity in parsed_entities:
+        x, y, z = coords(entity)
+        merged[(x, y, z)] = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "type_id": entity.get("type_id", -1),
+            "nbt": entity.get("nbt"),
+            "nbt_bytes": entity.get("nbt_bytes", b""),
+        }
+
+    for entity in pending_entities:
+        x, y, z = coords(entity)
+        nbt_value = entity.get("nbt")
+        if not isinstance(nbt_value, dict):
+            continue
+        if "id" not in nbt_value:
+            previous = merged.get((x, y, z))
+            old_nbt = previous.get("nbt") if previous else None
+            if not isinstance(old_nbt, dict) or "id" not in old_nbt:
+                logger.debug(f"方块实体更新缺少 id 且无同坐标实体可继承: ({x}, {y}, {z})")
+                continue
+            nbt_value = dict(nbt_value)
+            nbt_value["id"] = old_nbt["id"]
+        merged[(x, y, z)] = {
+            "x": x,
+            "y": y,
+            "z": z,
+            "type_id": entity.get("type_id", -1),
+            "nbt": nbt_value,
+            "nbt_bytes": entity.get("nbt_bytes", b""),
+        }
+    return list(merged.values())

@@ -47,6 +47,7 @@ SUITES = [
     ("跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）", "version_encoding_test.py"),
     ("注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）", "registry_fallback_test.py"),
     ("区块去重完成度（分阶段重发不丢完整版本）", "chunk_dedup_test.py"),
+    ("方块实体更新（告示牌/置物架文字 / 坐标合并 / 展示框朝向）", "blockentity_update_test.py"),
     ("打包与冻结路径测试（frozen 路径 / doctor 入口 / --version / CI 配置）",
      "packaging_test.py"),
     ("独立规范校验（对照真实 1.21.10 世界，不依赖项目代码）", "spec_validator.py"),

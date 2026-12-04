@@ -337,4 +337,27 @@ def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     frame_item = rec.extra.get("frame_item")
     if frame_item:
         entry["Item"] = nbt.compound(frame_item)
+    if any(t in rec.type_name for t in _FRAME_TYPES):
+        # 展示框朝向/旋转：Facing 必须补，否则导出后朝向错乱
+        entry["Facing"] = nbt.Byte(_frame_facing(rec.yaw))
+        entry["ItemRotation"] = nbt.Byte(0)
+        entry["Invisible"] = nbt.Byte(0)
+        if "glow_item_frame" not in rec.type_name:
+            entry["Fixed"] = nbt.Byte(0)
     return entry
+
+
+def _frame_facing(yaw: float) -> int:
+    """展示框朝向（Facing 字节）：按 Direction.fromYRot 语义从出生包 yaw 换算。
+
+    0=down, 1=up, 2=north, 3=south, 4=west, 5=east。
+    地板/天花板上的展示框（yaw 无法表达上下）按水平朝向导出。
+    """
+    yaw = int(yaw) % 256
+    if 45 <= yaw < 135:
+        return 4      # west
+    if 135 <= yaw < 225:
+        return 2      # north
+    if 225 <= yaw < 315:
+        return 5      # east
+    return 3          # south

@@ -447,7 +447,7 @@ def test_pending_entity_bucket_bounded():
         for _ in range(20):
             parser._on_block_entity_data(_make_block_entity_payload(1, 2, 3))
         check("单区块缓存受上限约束",
-              len(parser.pending_block_entities[(0, 0)]) == 3)
+              len(parser.pending_block_entities[("minecraft:overworld", 0, 0)]) == 3)
     finally:
         proto_mod.MAX_PENDING_ENTITIES_PER_CHUNK = original
 

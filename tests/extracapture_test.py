@@ -175,6 +175,49 @@ async def test_container_patch_after_save():
               "已保存区块被正确打补丁")
 
 
+# ---------------------------------------------------------------- 方块实体更新
+def test_block_entity_update_merge():
+    """区块包实体 + Block Entity Data 更新：同坐标去重、缺 id 继承
+
+    告示牌改字 / 置物架（Shelf）换物品都走这条路径：区块先发，之后服务端
+    只发 Block Entity Data 更新（NBT 通常不带 id）。
+    """
+    parser = ProtocolParser(world_dir=tempfile.gettempdir(), allow_download=False)
+    parser.data_version = 4556
+    captured = []
+    parser.on_chunk_complete = lambda chunk, dim: captured.append(chunk)
+
+    sign = {
+        "id": nbt.String("minecraft:sign"),
+        "front_text": nbt.compound({
+            "messages": nbt.List(nbt.TAG_STRING, [nbt.String('{"text":"old"}')] * 4),
+        }),
+    }
+    section = ChunkSection(block_count=4096, fluid_count=0,
+                           block_states=[0] * 4096, biomes=[0] * 64)
+    parsed = ParsedChunk(x=0, z=0, heightmaps={}, sections=[section], block_entities=[{
+        "x": 5, "y": 3, "z": 2, "type_id": 7, "nbt": sign, "nbt_bytes": b"",
+    }])
+    parser.pending_block_entities[("minecraft:overworld", 0, 0)] = [{
+        "x": 5, "y": 3, "z": 2, "type_id": -1,
+        "nbt": {"front_text": nbt.compound({
+            "messages": nbt.List(nbt.TAG_STRING, [nbt.String('{"text":"new"}')] * 4),
+        })},
+        "nbt_bytes": b"",
+    }]
+    parser._emit_chunk(parsed)
+    check(len(captured) == 1, "区块回调触发")
+    if captured:
+        entities = captured[0].block_entities
+        check(len(entities) == 1, f"同坐标去重后 1 条 (got {len(entities)})")
+        check(entities[0]["nbt"].get("id") == nbt.String("minecraft:sign"),
+              "缺 id 更新继承原 id")
+        check(str(entities[0]["nbt"]["front_text"]["messages"][0]) == '{"text":"new"}',
+              "更新后的文字生效")
+    check(("minecraft:overworld", 0, 0) not in parser.pending_block_entities,
+          "pending 已被消费")
+
+
 # ---------------------------------------------------------------- 地图画
 def test_maps():
     collector = MapCollector()
@@ -299,6 +342,7 @@ def main() -> int:
     test_window_items_parsing()
     asyncio.run(test_container_merge_pending())
     asyncio.run(test_container_patch_after_save())
+    test_block_entity_update_merge()
     test_maps()
     test_entities()
     test_position_and_spawn()
