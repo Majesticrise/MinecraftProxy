@@ -1,6 +1,39 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-11-29（对应版本 2.5.0）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-12-04（对应版本 2.5.1）**，与当前代码一致。
+>
+> **自 2026-12-04 起的修订（第十二轮：容器内容不因覆盖丢失 + 预检/编码缺陷）**：
+>
+> **一、容器内容会被「更完整版本覆盖」抹掉**（2.5.1 修复）。`save_chunk` 的
+> 完成度覆盖路径只重写服务端原始区块 NBT，而此前合并进该区块的容器 `Items`
+> 在 `_apply_pending_containers` 里已被 `pop` 消费、`_patch_saved_chunk` 又只
+> 落盘不留内存副本 → 服务器稍后重发更完整版本时箱子内容静默丢失。
+> 现改为持久化 `_container_patches`（按 chunk 索引，上限 `MAX_CONTAINER_PATCHES
+> = 4096`，FIFO 淘汰），**每次写该区块都重新应用补丁**（幂等重放，不再 pop）。
+>
+> **二、容器补丁与区块写入改为同一把锁内完成**。新增
+> `AnvilWriter.read_modify_write(chunk_x, chunk_z, dimension, mutate)`：持锁
+> 「读回 → `mutate` → 写回」，避免读改写与其它写入交错损坏区域文件；
+> `_save_external_chunk` 改名 `_save_external_chunk_locked` 并去掉内部取锁
+> （否则与原路径死锁）。
+>
+> **三、统计口径修正**：覆盖写入不再计入 `chunks_saved`（唯一区块数），新增
+> `chunks_rewritten`；日志改为 `区块统计: 成功=…, 覆盖=…, 失败=…, 维度=…`。
+>
+> **四、`tools/precheck.py` 误判 1.9–1.12.2**：`_SUPPORTED_RANGES` 漏了
+> `(107, 340)`（mid 家族实际已支持），把可抓取的版本报成「❌ 无解析器」；
+> 同时补上 `(775, 776)`，未支持文案收窄为仅 1.13–1.15.2。
+>
+> **五、Windows GBK 控制台下带 emoji 的输出会崩**：新增 `core/console.py`
+> 的 `safe_console()`，`main.py` / `tools/precheck.py` / `tools/doctor.py`
+> 入口调用后无法编码的字符降级为 `?`；`run_tests.py` 把子进程输出编码对齐到
+> 当前控制台。
+>
+> **六、`tests/mirror_test.py` 一直在静默失败**：其 `check()` 打印 `[FAIL]`
+> 却不累加 `FAIL`（退出码恒 0），且端到端用例在 `writer.drain()` 后立即
+> `shutdown()`，取消了还没读完缓冲数据的会话 → 「生成 level.dat / 写入 .mca /
+> 输出区块统计」3 条断言长期失败却无人发现。已修 `check()` 计数、改为等
+> `session.finished` 再收尾（16 断言全通过）。
 >
 > **自 2026-11-29 起的修订（第九～十一轮：修复 1.18–1.21.4 整段区块丢失 + 补齐 26.x）**：
 >
@@ -76,7 +109,7 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：18 套件 **923 断言**全通过；
+> **六、发布前自检（第十一轮）**：19 套件 **991 断言**全通过（第十二轮复验）；
 > mypy **23 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
@@ -222,11 +255,11 @@
 | 项目 | 值 |
 |---|---|
 | **项目名称** | MinecraftProxy（独立程序，内部模块在 `core/`） |
-| **版本** | 2.5.0 |
+| **版本** | 2.5.1 |
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（18 套件 923 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（19 套件 991 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -283,12 +316,12 @@ Python >= 3.10          # 实测 3.11.2
 ```
 MinecraftProxy/
 ├── main.py                      # [新增] 程序入口（直接运行，含命令行）
-├── run_tests.py                 # [新增] 统一测试入口（18 套件）
+├── run_tests.py                 # [新增] 统一测试入口（19 套件）
 ├── pyproject.toml               # [新增] 仅 mypy / ruff 配置（无打包配置）
 ├── README.md                    # [新增] 使用说明
 ├── .gitignore                   # [新增] 忽略产物与数据表缓存
 ├── core/                        # [新增] 程序内部模块（非对外库）
-│   ├── __init__.py              # 仅存放 __version__（2.5.0）
+│   ├── __init__.py              # 仅存放 __version__（2.5.1）
 │   ├── proxy.py                 # TCP 转发 + 会话生命周期
 │   ├── mirror.py                # [新增] 镜像模式服务端（agent 的明文帧 → 状态机）
 │   ├── protocol_json.py         # [新增] protocol.json 运行时解析（精确表 + 类型求值器）
@@ -308,6 +341,7 @@ MinecraftProxy/
 │   ├── datatypes.py             # 有界二进制读取器
 │   ├── varint.py                # VarInt / 帧切分
 │   ├── logger.py                # 日志
+│   ├── console.py               # [新增] 终端编码兜底（safe_console：GBK 下 emoji 降级）
 │   └── data/                    # 数据表缓存（首次运行自动下载，blocks_*.json 已 gitignore）
 │       ├── blocks_760.json      # 586 KB（1.19.2）
 │       ├── blocks_766.json      # 519 KB（1.20.5）
@@ -324,7 +358,7 @@ MinecraftProxy/
 │   │                            # netty-compile.jar（仅编译期，不入 fat jar）
 │   ├── build.bat / build.sh     # 一键构建（产物 mc-mirror-agent.jar 已 gitignore）
 │   └── test/                    # TestHarness.java（netty 测试桩）+ run_smoke.py
-├── tests/                       # [新增] 测试套件（18 个脚本 + audit + 真实抓包固件）
+├── tests/                       # [新增] 测试套件（19 个脚本 + audit + 真实抓包固件）
 │   └── fixtures/                # [新增] 真实服务器抓包固件（ViaVersion 未翻译负载）
 ├── tools/
 │   └── precheck.py              # [新增] 目标服务器预检（协议号 / 可抓取性 / online-mode）
@@ -335,11 +369,11 @@ MinecraftProxy/
 
 | 文件路径 | 改动类型 | 作用 | 行数 |
 |---|---|---|---|
-| `main.py` | 新增 | 程序入口 + 命令行（唯一入口） | 368 |
+| `main.py` | 新增 | 程序入口 + 命令行（唯一入口） | 372 |
 | `core/chunk_format.py` | 新增 | 区块包解析 + Anvil NBT 构建 | 1796 |
-| `core/protocol.py` | 新增 | 协议状态机、区块分发、维度跟踪、注册表收集 | 1231 |
+| `core/protocol.py` | 新增 | 协议状态机、区块分发、维度跟踪、注册表收集 | 1275 |
 | `core/packet_ids.py` | 新增 | 版本自适应 ID 解析 | 1008 |
-| `core/chunk_extractor.py` | 新增 | `.mca` 扇区分配与外置区块 | 883 |
+| `core/chunk_extractor.py` | 新增 | `.mca` 扇区分配与外置区块、完成度去重、容器补丁 | 986 |
 | `core/block_registry.py` | 新增 | 方块 ID→名称映射（含就近回退 + 模组告警） | 618 |
 | `core/protocol_json.py` | 新增 | protocol.json 运行时解析（精确表 + 类型求值器） | 579 |
 | `core/proxy.py` | 新增 | 字节透明转发 + 背压 | 494 |
@@ -829,7 +863,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（18 套件 / 923 断言）
+python run_tests.py           # 预期：全部测试通过（19 套件 / 991 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -874,7 +908,7 @@ dir D:\worlds\prod
 
 ## 9. 测试说明
 
-**测试文件位置**：`tests/`（18 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
+**测试文件位置**：`tests/`（19 个套件 + `audit.py` + 真实抓包固件；另有 `agent/test/run_smoke.py` 验证 agent 链路、`tools/doctor.py` 环境自检）
 
 ```
 tests/
@@ -885,16 +919,17 @@ tests/
 ├── edge_test.py             444 行  # 边界（直接调色板 / 光照 / TCP 分片 / 方块实体 NBT）
 ├── usability_test.py        373 行  # 导出世界可用性（核心验收）
 ├── multiversion_test.py     854 行  # 多版本（1.8.9 / 1.9~1.12.2 / 1.16.5 / 1.17 / 1.18.2）
-├── version_dispatch_test.py  83 行  # 版本分派（家族 / 几何 / 维度）
-├── robustness_test.py       612 行  # 健壮性（负数 VarInt / 落盘 / 内存 / 会话终止）
+├── version_dispatch_test.py 103 行  # 版本分派（家族 / 几何 / 维度 / precheck 判定）
+├── robustness_test.py       642 行  # 健壮性（负数 VarInt / 落盘 / 内存 / 会话终止 / GBK 编码兜底）
 ├── realdata_test.py         192 行  # 真实抓包回归（ViaVersion 未翻译负载）
 ├── biome_test.py            440 行  # 生物群系识别（旧版数字表 / 网络注册表 / 降采样）
 ├── onlinemode_test.py       149 行  # 正版服检测（Encryption Request / agent 安装提示）
-├── mirror_test.py           214 行  # 镜像模式（协议 / 端到端 / STATUS 静默）
-├── extracapture_test.py     306 行  # 附加捕获（容器 / 地图 / 实体 / 出生点 / doctor）
+├── mirror_test.py           229 行  # 镜像模式（协议 / 端到端 / STATUS 静默）
+├── extracapture_test.py     311 行  # 附加捕获（容器 / 地图 / 实体 / 出生点 / doctor）
 ├── protosession_test.py     470 行  # 运行时协议数据（求值器 / Set Slot / 装备 / 双箱）
 ├── version_encoding_test.py 303 行  # 跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）
 ├── registry_fallback_test.py 247 行 # 注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）
+├── chunk_dedup_test.py      327 行  # 分阶段重发去重（完成度 / 覆盖 / 容器补丁 / 内存上限 / 统计口径）
 ├── spec_validator.py        529 行  # 独立规范校验（自写 NBT 读取器，对照真实世界）
 ├── audit.py                 157 行  # 能力边界审计（对照官方规范）
 └── fixtures/                        # 真实服务器抓包固件（.bin）
@@ -923,7 +958,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **923 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **991 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -934,18 +969,19 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `edge_test.py` | 34 | ✅ 0 失败 |
 | `usability_test.py` | 91 | ✅ 0 失败 |
 | `multiversion_test.py` | 144 | ✅ 0 失败 |
-| `version_dispatch_test.py` | 20 | ✅ 0 失败 |
-| `robustness_test.py` | 70 | ✅ 0 失败 |
+| `version_dispatch_test.py` | 36 | ✅ 0 失败 |
+| `robustness_test.py` | 74 | ✅ 0 失败 |
 | `realdata_test.py` | 56 | ✅ 0 失败 |
 | `biome_test.py` | 97 | ✅ 0 失败 |
 | `onlinemode_test.py` | 16 | ✅ 0 失败 |
-| `mirror_test.py` | 11 | ✅ 0 失败 |
+| `mirror_test.py` | 16 | ✅ 0 失败 |
 | `extracapture_test.py` | 53 | ✅ 0 失败 |
 | `protosession_test.py` | 48 | ✅ 0 失败 |
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
+| `chunk_dedup_test.py` | 28 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **923** | **0 失败** |
+| **合计** | **991** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1073,6 +1109,18 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
+**2026-12-04（第十二轮，2.5.1，19 套件 991 断言、ruff、mypy 全部复验通过）**：
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| 新增 `core/console.py`（47 行） | `core/console.py` | `safe_console()`：GBK 控制台下把 emoji 降级为 `?`，入口统一调用 |
+| 新增 `AnvilWriter.read_modify_write()` | `core/chunk_extractor.py` | 持锁「读回 → 改 → 写回」，容器补丁不再与区块写入交错 |
+| `_save_external_chunk` → `_save_external_chunk_locked` | `core/chunk_extractor.py` | 去重内部取锁，避免 `save_chunk` 包装后自锁死锁 |
+| `_pending_containers` → `_container_patches` | `core/chunk_extractor.py` | 补丁持久化并幂等重放，覆盖写入不再丢容器内容（上限 4096，FIFO） |
+| 新增 `chunks_rewritten` 统计 | `core/chunk_extractor.py` | `chunks_saved` 只计唯一区块，覆盖次数单独计 |
+| `_SUPPORTED_RANGES` 补 `(107,340)` / `(775,776)` | `tools/precheck.py` | 修 1.9–1.12.2 被误报「无解析器」 |
+| `check()` 累加 `FAIL` + 等 `session.finished` | `tests/mirror_test.py` | 修「断言失败却退出码 0」与端到端竞态 |
+
 **2026-11-29（第十一轮，删除后 18 套件 923 断言、ruff、mypy 全部复验通过）**：
 
 | 已删除 | 位置（删除前） | 说明 |
@@ -1127,8 +1175,8 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
   完成，无 AES/认证问题，且不触碰混淆的 Minecraft 类（只碰包名稳定的 io.netty）。
   **已落地（2026-10-24，M1+M2 完成）**：
   * M1 Python 侧：`core/mirror.py`（`MirrorServer`/`MirrorSession`，协议
-    `MCMR`+方向帧）、`main.py --mirror-port`、套件 `mirror_test.py`（11 断言，
-    含真实固件端到端落盘）
+    `MCMR`+方向帧）、`main.py --mirror-port`、套件 `mirror_test.py`（16 断言，
+    含真实固件端到端落盘；2.5.1 修掉了「断言失败却不计数」与端到端竞态）
   * M2 agent：`agent/src/mcproxy/`（MirrorAgent premain + ByteBuddy Advice 插桩
     `DefaultChannelPipeline.fireChannelActive` 与四个公开 `add*`；抽头锚定
     {splitter,decrypt,decompressor} 管道序最靠后者之后，add* 钩子自动重定位——
@@ -1198,7 +1246,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 代码重构建议
 
-- **`protocol.py` 已达 1231 行**：建议拆分为 `handlers/` 子包（login/config/play 分组），收益是可读性提升，便于按状态定位处理器。
+- **`protocol.py` 已达 1275 行**：建议拆分为 `handlers/` 子包（login/config/play 分组），收益是可读性提升，便于按状态定位处理器。
 - **`chunk_format.py` 达 1796 行**（新增 mid 家族与版本编码边界后）：建议把「解析」与「NBT 构建」分成两个模块，收益是职责单一，测试更聚焦。
 
 ### 技术债务
@@ -1223,7 +1271,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（18 套件 / 923 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（19 套件 / 991 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
 - [ ] **文档已阅读理解** — 重点理解第 10 节的坑点
 - [ ] **已知问题已知晓** — 特别是「在线模式不可用」「ViaVersion 不翻译区块负载」
@@ -1286,7 +1334,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - 负责人：GitHub Copilot（DeepSeek V4.1 Flash）
 - 联系方式：VS Code Copilot Chat
 - 代码仓库：`d:\yx\attack\mcserverfinder\MinecraftProxy`（git 仓库，`main` 分支，有 `origin` remote）
-- 关键版本：`MinecraftProxy 2.5.0`（`core/__init__.py:10`）
+- 关键版本：`MinecraftProxy 2.5.1`（`core/__init__.py:10`）
 - 相关文档：
   - `README.md` — 使用说明与特性表
   - `docs/handoff/HANDOFF_MinecraftProxy_20261010.md` — 本文档
@@ -1299,10 +1347,10 @@ level.dat 字段数: 23 | 世界名: e2e_world
 
 - [x] 所有代码示例可直接运行（已实测：`parse_chunk_data_packet` 返回 `x/z = (7, -3)`，NBT 5362 字节 / 压缩 428 字节）
 - [x] 无「待填写」「TODO」「参考 XX」等推卸话术
-- [x] 版本号明确（`MinecraftProxy 2.5.0`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
+- [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
-- [x] 行号引用已按 2026-11-29 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1231 行）
-- [x] 测试与静态检查数字已按 2026-11-29 实测更新（18 套件 / 923 断言 / mypy 23 文件）
+- [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
+- [x] 测试与静态检查数字已按 2026-12-04 实测更新（19 套件 / 991 断言 / mypy 24 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

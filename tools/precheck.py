@@ -32,6 +32,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.console import safe_console  # noqa: E402
 from core.packet_ids import PROTOCOL_VERSION_NAMES  # noqa: E402
 from core.protocol import chunk_format_family  # noqa: E402
 from core.varint import VarInt  # noqa: E402
@@ -39,11 +40,13 @@ from core.varint import VarInt  # noqa: E402
 DEFAULT_PORT = 25565
 TIMEOUT = 8.0
 
-# 有区块解析器的协议号区间（闭区间）。1.9~1.15.2 目前没有解析器。
+# 有区块解析器的协议号区间（闭区间）。1.13~1.15.2 目前没有解析器。
 _SUPPORTED_RANGES = (
-    (47, 47),          # 1.8 ~ 1.8.9
-    (735, 756),        # 1.16 ~ 1.17.1
-    (757, 774),        # 1.18 ~ 1.21.11
+    (47, 47),          # 1.8 ~ 1.8.9（legacy）
+    (107, 340),        # 1.9 ~ 1.12.2（mid：跨 long 位打包 / 直接模式）
+    (735, 756),        # 1.16 ~ 1.17.1（flattened）
+    (757, 774),        # 1.18 ~ 1.21.11（modern / caves）
+    (775, 776),        # 26.1 ~ 26.2（modern，数据取 26.1）
     (777, 777),        # 26.3
 )
 
@@ -130,10 +133,8 @@ def classify(protocol: int | None) -> tuple[str, str]:
         return "✅ 可抓取", f"{label} · {family} 家族"
     if protocol < 47:
         return "❌ 太旧", f"协议 {protocol} 早于 1.8，无解析器"
-    if 107 <= protocol <= 578:
-        return "❌ 无解析器", f"协议 {protocol}（1.9~1.15.2）暂无区块解析器"
-    if 775 <= protocol <= 776:
-        return "⚠️ 未验证", f"协议 {protocol}（{name or '?'}）会走结构探测"
+    if 393 <= protocol <= 578:
+        return "❌ 无解析器", f"协议 {protocol}（1.13~1.15.2）暂无区块解析器"
     return "⚠️ 未验证", f"协议 {protocol} 未知，将走结构探测"
 
 
@@ -304,6 +305,8 @@ def check(addr: str, probe_login: bool = False, protocol: int | None = None) -> 
 
 
 def main() -> int:
+    # GBK 控制台下 ✅/❌ 无法编码，先降级为 ? 而不是抛 UnicodeEncodeError
+    safe_console()
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         print(__doc__)

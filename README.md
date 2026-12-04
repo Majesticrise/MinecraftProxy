@@ -22,6 +22,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **多维度** | 主世界、下界、末地、以及模组自定义维度各自独立目录 |
 | **多玩家安全** | 进程级共享锁，并发写同一区域文件不会损坏 |
 | **光照保真** | `SkyLight` / `BlockLight` 写入对应 section |
+| **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
 
 ## 支持的版本与服务端
 
@@ -207,6 +208,11 @@ python main.py --mirror-port 25566 --world-dir ./downloaded_world
 python --version    # 需 >= 3.10
 ```
 
+> 终端编码：Windows 默认 GBK（cp936）无法表示 ✅/❌/⚠️，直接 `print` 会抛
+> `UnicodeEncodeError`。入口（`main.py` / `tools/precheck.py` / `tools/doctor.py`）
+> 都会先调用 `core.console.safe_console()`，把无法编码的字符降级为 `?`；
+> `python run_tests.py` 也会把子进程输出编码对齐到当前控制台。
+
 ## 目录结构
 
 ```
@@ -230,6 +236,7 @@ MinecraftProxy/
 │   ├── datatypes.py        # 二进制读取器
 │   ├── varint.py           # VarInt / 帧切分
 │   ├── logger.py           # 日志
+│   ├── console.py          # 终端编码兜底（GBK 下 emoji 降级为 ?）
 │   └── data/               # 方块数据表缓存（首次运行自动下载）
 ├── agent/                  # mc-mirror-agent（正版服镜像模式的 javaagent）
 │   ├── src/mcproxy/        # agent 源码（premain + netty 插桩 + 镜像客户端）
@@ -375,7 +382,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 18 个套件共 923 条断言，全部通过：
+当前 19 个套件共 991 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -386,16 +393,17 @@ python tests/audit.py              # 能力边界审计
 | `edge_test.py` | 34 | 直接调色板 / 光照（含前缀容错）/ 方块实体 NBT / 探测重试 / 分片边界 |
 | `usability_test.py` | 91 | 导出世界可用性（含区块顶层键 / 生物群系调色板类型 / level.dat 结构） |
 | `multiversion_test.py` | 144 | 1.8 / **1.9–1.12.2（跨 long 位打包 / 直接模式 / 包内方块实体 / 探测 / 完整会话含切维度）** / 1.16.5 / 1.17 / 1.18.2（含 Map Chunk Bulk） |
-| `version_dispatch_test.py` | 20 | 版本分派（家族 / 几何 / 维度） |
-| `robustness_test.py` | 70 | 负数 VarInt / 落盘 / 内存上限 / 网络 / 信号 / 客户端断开即结束 |
+| `version_dispatch_test.py` | 36 | 版本分派（家族 / 几何 / 维度 / 预检工具的支持区间判定） |
+| `robustness_test.py` | 74 | 负数 VarInt / 落盘 / 内存上限 / 网络 / 信号 / 客户端断开即结束 / GBK 控制台编码兜底 |
 | `realdata_test.py` | 56 | 真实抓包（ViaVersion 未翻译负载）/ 1.21.9 精确表 |
 | `biome_test.py` | 97 | **生物群系识别**（1.8 / 1.16 数字表 / 1.18+ 网络注册表 / 降采样 / 归一化） |
 | `onlinemode_test.py` | 16 | **正版服检测**（Encryption Request 探测 / 精确表别名 / agent 安装提示 / 镜像模式不告警） |
-| `mirror_test.py` | 11 | **镜像模式**（协议 magic / 登录链端到端 / 真实固件落盘 / STATUS 静默） |
+| `mirror_test.py` | 16 | **镜像模式**（协议 magic / 登录链端到端 / 真实固件落盘 / STATUS 静默） |
 | `extracapture_test.py` | 53 | **附加捕获**（容器三格式解析与两条合并路径 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
 | `protosession_test.py` | 48 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
+| `chunk_dedup_test.py` | 28 | **分阶段重发去重**（完成度计算 / 只允许更高完成度覆盖 / 覆盖后容器内容不丢 / 去重表与容器补丁的内存上限 / 统计口径） |
 | `spec_validator.py` | 104 | **独立**规范校验（自写 NBT 读取器，对照真实 1.21.10 世界） |
 
 > 注：`spec_validator.py` 依赖本地金样本数据（真实 1.21.10 世界 + 官方
@@ -441,6 +449,9 @@ ruff check .
   站在箱子旁边不会下载里面的东西。1.20.5+（协议 766+）的物品组件格式已支持
   （按该版本 protocol.json 类型树解析）；组件中仅 `custom_data` 落盘为 `tag`，
   自定义名称/附魔等组件不迁移（物品 id 与数量保真）
+- **容器补丁有内存上限**：为避免长时间抓取把内存吃满，已捕获的容器补丁最多保留
+  4096 个（按捕获顺序淘汰最旧的）。被淘汰的容器若所在区块之后又被更完整的版本覆盖，
+  那份内容会退回该区块自带的方块实体内容（世界不会损坏，只丢该箱子的物品）
 - **双箱拆分的小限制**：1.13+ 按方块状态的 `type` 属性精确拆分左右半格；
   1.9 ~ 1.12.2 的旧版导出不含该属性，按「坐标小的半格拿前 27 格」的确定规则拆分，
   两半内容有一半概率对调（内容不丢，仅顺序）

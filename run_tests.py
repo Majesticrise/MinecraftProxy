@@ -6,12 +6,19 @@
     python run_tests.py selftest   # 只运行指定套件（子串匹配）
 """
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 TESTS = ROOT / "tests"
+
+# 子进程的输出编码跟随父进程控制台（Windows 默认 cp936），并允许无法编码的
+# 字符降级为 ?：既不把中文变成乱码，也不会因 ✅ 之类字符直接崩掉。
+_CONSOLE_ENCODING = sys.stdout.encoding or "utf-8"
+CHILD_ENV = dict(os.environ)
+CHILD_ENV["PYTHONIOENCODING"] = f"{_CONSOLE_ENCODING}:replace"
 
 SUITES = [
     ("单元测试（NBT / 区块 / ID 解析 / 区域写入）", "selftest.py"),
@@ -53,6 +60,7 @@ def main(argv):
         result = subprocess.run(
             [sys.executable, str(TESTS / script)],
             cwd=str(ROOT),
+            env=CHILD_ENV,
         )
         if result.returncode != 0:
             failed.append(script)

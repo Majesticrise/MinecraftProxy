@@ -594,6 +594,35 @@ def test_client_disconnect_ends_session():
     asyncio.run(scenario())
 
 
+def test_gbk_console_output():
+    """Windows 默认 GBK 控制台下，带 emoji 的输出不能崩（core.console 兜底）"""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "gbk"      # 模拟默认 Windows 控制台
+    env.pop("PYTHONUTF8", None)
+
+    code = (
+        f"import sys; sys.path.insert(0, r'{root}');"
+        "from core.console import safe_console;"
+        "from tools.precheck import classify;"
+        "safe_console(); print(*classify(393)); print(*classify(340))"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], cwd=root, env=env,
+                          capture_output=True, timeout=120)
+    check("GBK 控制台下带 emoji 的输出不崩", proc.returncode == 0)
+    out = proc.stdout.decode("gbk", errors="replace")
+    check("GBK 下 emoji 降级为 ?", "?" in out)
+    check("GBK 下中文说明仍可读", "暂无区块解析器" in out and "1.13" in out)
+
+    help_proc = subprocess.run(
+        [sys.executable, os.path.join(root, "tools", "precheck.py"), "--help"],
+        cwd=root, env=env, capture_output=True, timeout=120,
+    )
+    check("precheck --help 在 GBK 下退出码 0", help_proc.returncode == 0)
+
+
 if __name__ == "__main__":
     test_varint_negative()
     test_track_write_drain()
@@ -607,6 +636,7 @@ if __name__ == "__main__":
     test_pending_entity_bucket_bounded()
     test_run_shutdown_path()
     test_client_disconnect_ends_session()
+    test_gbk_console_output()
 
     print(f"\n===== 结果: {PASS} 通过, {FAIL} 失败 =====")
     raise SystemExit(1 if FAIL else 0)

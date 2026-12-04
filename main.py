@@ -358,6 +358,10 @@ async def run(argv=None):
 
 
 def main(argv=None):
+    # 终端编码兜底：GBK 控制台下也不因无法编码的字符崩溃
+    from core.console import safe_console
+
+    safe_console()
     try:
         return asyncio.run(run(argv))
     except KeyboardInterrupt:

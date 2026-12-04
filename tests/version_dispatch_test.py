@@ -70,11 +70,31 @@ def test_legacy_respawn():
     check("维度 = 末地", parser.dimension_name == "minecraft:the_end", f"got {parser.dimension_name}")
 
 
+def test_precheck_classify():
+    """预检工具的「是否可抓取」判定必须与实际解析能力一致"""
+    print("\n== 预检工具的支持区间判定 ==")
+    from tools.precheck import classify
+
+    for proto in (47, 107, 340, 735, 754, 757, 774, 775, 776, 777):
+        status, detail = classify(proto)
+        check(f"[{proto}] 判为可抓取", status.startswith("✅"), f"{status} / {detail}")
+
+    for proto in (393, 404, 477, 578):
+        status, detail = classify(proto)
+        check(f"[{proto}] 判为无解析器（1.13~1.15.2）",
+              status.startswith("❌") and "1.13~1.15.2" in detail,
+              f"{status} / {detail}")
+
+    check("[800] 未知协议 -> 未验证", classify(800)[0].startswith("⚠️"))
+    check("[None] 无协议号 -> 未知", classify(None)[0] == "?")
+
+
 def main():
     print("== ProtocolParser 多版本分派测试 ==")
     test_family_and_geometry()
     test_legacy_join_game()
     test_legacy_respawn()
+    test_precheck_classify()
     print(f"\n===== 分派测试: {PASS} 通过, {FAIL} 失败 =====")
     return 1 if FAIL else 0
 

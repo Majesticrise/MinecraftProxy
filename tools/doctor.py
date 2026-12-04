@@ -117,6 +117,9 @@ def check_smoke() -> None:
 
 
 def main() -> int:
+    from core.console import safe_console
+
+    safe_console()
     parser = argparse.ArgumentParser(description="MinecraftProxy 一键自检")
     parser.add_argument("--smoke", action="store_true", help="追加 agent 链路冒烟测试")
     args = parser.parse_args()

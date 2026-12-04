@@ -38,6 +38,7 @@ def check(cond, msg):
     if cond:
         PASS += 1
     else:
+        FAIL += 1
         print(f"  [FAIL] {msg}")
 
 
@@ -107,6 +108,8 @@ async def e2e_full_session():
         def send(direction: int, frame: bytes):
             writer.write(bytes([direction]) + len(frame).to_bytes(4, "big") + frame)
 
+        # 统计日志在会话收尾时打印，所以捕获必须早于发帧
+        cap = capture("core.chunk_extractor")[0]
         # 完整登录链：握手 -> Login Success -> Login Ack -> Finish Config -> PLAY
         send(1, bare(0x00, handshake_payload(PROTOCOL, 2)))
         send(0, bare(0x02, b"\x01" * 16 + write_string("Tester")))   # Login Success
@@ -118,8 +121,20 @@ async def e2e_full_session():
         writer.write_eof()
         await writer.drain()
 
-        cap = capture("core.chunk_extractor")[0]
+        # 等会话自己读完缓冲数据并收尾：直接 shutdown 会取消任务，
+        # 早于读尽数据就会丢区块，断言随之随机失败。
         try:
+            for _ in range(200):
+                if server.sessions:
+                    break
+                await asyncio.sleep(0.01)
+            check(bool(server.sessions), "镜像会话已建立")
+            if server.sessions:
+                try:
+                    await asyncio.wait_for(server.sessions[0].finished.wait(),
+                                           timeout=10)
+                except asyncio.TimeoutError:
+                    check(False, "镜像会话在 10 秒内收尾")
             await asyncio.wait_for(server.shutdown(), timeout=30)
         finally:
             logging.getLogger("core.chunk_extractor").removeHandler(cap)

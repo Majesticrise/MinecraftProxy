@@ -280,10 +280,15 @@ def test_position_and_spawn():
 
 # ---------------------------------------------------------------- doctor
 def test_doctor():
+    # 显式给子进程指定 UTF-8 输出：否则它跟随本机区域设置（Windows 默认
+    # cp936），中文说明会解成乱码、断言随环境随机失败。
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     result = subprocess.run(
         [sys.executable, os.path.join(os.path.dirname(os.path.dirname(
             os.path.abspath(__file__))), "tools", "doctor.py")],
-        capture_output=True, timeout=120,
+        capture_output=True, timeout=120, env=env,
     )
     check(result.returncode == 0, f"doctor 自检退出码 0 (got {result.returncode})")
     out = result.stdout.decode("utf-8", errors="replace")
