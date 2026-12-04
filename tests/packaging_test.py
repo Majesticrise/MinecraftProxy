@@ -1,4 +1,4 @@
-"""
+r"""
 打包与冻结路径测试：源码 / PyInstaller 冻结两套路径解析
 
 为什么需要
@@ -9,6 +9,14 @@ exe 版把代码塞进 `_internal/`，`Path(__file__).parent` 不再是真实目
 * 可写目录不可写时能退到用户目录（而不是启动即崩）
 * `--doctor` / `--version` / 构建脚本在源码模式下仍可用
 * spec 用的是 onedir（不是 onefile）
+
+**为什么所有与 `app_root()` 的比较都要先 `resolve()`**
+----------------------------------------------------
+`app_root()` 冻结时返回 `Path(sys.executable).resolve().parent`（见
+`core/paths.py:45`）。GitHub Actions 的 Windows runner 把 `%TEMP%` 写成 8.3 短名
+（`C:\Users\RUNNER~1\AppData\Local\Temp`），而 `resolve()` 会展开成长名
+（`C:\Users\runneradmin\...`）。若测试拿未解析的 `Path(tmp)` 去比较，长名 vs 短名
+必然不等 —— 本机没有短名时却是绿的，于是只在 CI 上翻车（2.5.3 的真实事故）。
 """
 import contextlib
 import io
@@ -67,12 +75,13 @@ def frozen(exe_path: Path, meipass: Path | None = None):
 
 def test_source_mode():
     print("\n== 源码运行模式 ==")
+    root = ROOT.resolve()
     check("is_frozen() 为 False", paths.is_frozen() is False)
-    check("app_root() 指向项目根", paths.app_root() == ROOT, f"实际 {paths.app_root()}")
+    check("app_root() 指向项目根", paths.app_root() == root, f"实际 {paths.app_root()}")
     check("bundled_data_dir() 为 None（避免破坏测试隔离）",
           paths.bundled_data_dir() is None)
     check("writable_data_dir() 是 core/data",
-          paths.writable_data_dir() == ROOT / "core" / "data")
+          paths.writable_data_dir() == root / "core" / "data")
     first = paths.writable_data_dir()
     check("writable_data_dir() 结果被缓存", paths.writable_data_dir() is first)
 
@@ -83,15 +92,18 @@ def test_frozen_mode():
         base = Path(tmp)
         exe = base / "MinecraftProxy.exe"
         exe.write_bytes(b"")
+        # app_root() 内部会 resolve()，比较基准也要用解析后的路径：
+        # CI 的 %TEMP% 是 8.3 短名（C:\Users\RUNNER~1\...），直接用 Path(tmp) 会不等
+        root = exe.resolve().parent
         with frozen(exe, base / "_internal"):
             check("is_frozen() 为 True", paths.is_frozen() is True)
-            check("app_root() 是 exe 所在目录", paths.app_root() == base,
+            check("app_root() 是 exe 所在目录", paths.app_root() == root,
                   f"实际 {paths.app_root()}")
             check("bundled_data_dir() 指向 _internal/core/data",
                   paths.bundled_data_dir() == base / "_internal" / "core" / "data")
             writable = paths.writable_data_dir()
             check("writable_data_dir() 在 exe 同级 core/data",
-                  writable == base / "core" / "data", f"实际 {writable}")
+                  writable == root / "core" / "data", f"实际 {writable}")
             check("可写目录确实被创建", writable.is_dir())
             dirs = block_registry._read_dirs()
             check("读取顺序含内置目录（2 项）", len(dirs) == 2, f"实际 {dirs}")
@@ -113,13 +125,66 @@ def test_frozen_fallback():
             with frozen(blocker / "MinecraftProxy.exe"):
                 writable = paths.writable_data_dir()
                 expected = local / "MinecraftProxy" / "data"
-                check("回退到 LOCALAPPDATA", writable == expected, f"实际 {writable}")
+                # 两侧都 resolve()：%LOCALAPPDATA% 也可能被系统写成 8.3 短名
+                check("回退到 LOCALAPPDATA",
+                      writable.resolve() == expected.resolve(), f"实际 {writable}")
                 check("回退目录可用", writable.is_dir())
         finally:
             if old_local is None:
                 os.environ.pop("LOCALAPPDATA", None)
             else:
                 os.environ["LOCALAPPDATA"] = old_local
+
+
+def _short_path(path: Path) -> Path | None:
+    """取 Windows 8.3 短名；非 Windows 或本机未启用短名时返回 None"""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    buf = ctypes.create_unicode_buffer(1024)
+    if not kernel32.GetShortPathNameW(str(path), buf, 1024):
+        return None
+    return Path(buf.value)
+
+
+def test_frozen_short_path():
+    print("\n== 冻结模式：exe 路径是 8.3 短名（CI 的 %TEMP% 形态）==")
+    with tempfile.TemporaryDirectory(prefix="packaging_shortname_") as tmp:
+        base = Path(tmp)
+        short = _short_path(base)
+        if short is None or short == base:
+            print("  [跳过] 本机未启用 8.3 短名，无法复现 CI 的路径形态")
+            check("8.3 短名用例（本机未启用，跳过）", True)
+            return
+        (short / "MinecraftProxy.exe").write_bytes(b"")
+        with frozen(short / "MinecraftProxy.exe"):
+            check("app_root() 解析回长名目录", paths.app_root() == base.resolve(),
+                  f"实际 {paths.app_root()}")
+            check("短名父目录本身与长名不等（正是 CI 失败的原因）",
+                  short.parent != base.resolve(), f"短名 {short}")
+            writable = paths.writable_data_dir()
+            check("可写目录落在解析后的长名目录",
+                  writable == base.resolve() / "core" / "data", f"实际 {writable}")
+
+
+def test_frozen_dotted_path():
+    print("\n== 冻结模式：exe 路径含 `..` ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        (base / "MinecraftProxy.exe").write_bytes(b"")
+        dotted = base / "sub" / ".." / "MinecraftProxy.exe"
+        with frozen(dotted):
+            check("app_root() 折叠 `..` 后指向真实目录",
+                  paths.app_root() == base.resolve(), f"实际 {paths.app_root()}")
+            writable = paths.writable_data_dir()
+            check("可写目录同样落在折叠后的目录",
+                  writable == base.resolve() / "core" / "data", f"实际 {writable}")
+            check("可写目录可用", writable.is_dir())
 
 
 def test_doctor_entry():
@@ -183,6 +248,8 @@ def test_workflows():
     if release.is_file():
         text = release.read_text(encoding="utf-8")
         check("release.yml 在 tag 上触发", "tags:" in text and "v*" in text)
+        check("release.yml 校验 tag 与 __version__ 一致",
+              "__version__" in text and "GITHUB_REF_NAME" in text)
 
 
 def main():
@@ -192,6 +259,8 @@ def main():
     test_source_mode()
     test_frozen_mode()
     test_frozen_fallback()
+    test_frozen_short_path()
+    test_frozen_dotted_path()
     test_doctor_entry()
     test_version_flag()
     test_build_script()

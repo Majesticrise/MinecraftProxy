@@ -8,15 +8,37 @@ permissions:
   contents: write
 
 jobs:
+  guard:
+    name: 校验 tag 与版本号一致
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 比对 core/__init__.py 的 __version__ 与 tag
+        run: |
+          set -euo pipefail
+          code_version="$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' core/__init__.py | tr -d '\r')"
+          if [ -z "${code_version}" ]; then
+            echo "::error::core/__init__.py 里找不到 __version__"
+            exit 1
+          fi
+          tag_version="${GITHUB_REF_NAME#v}"
+          echo "tag=${GITHUB_REF_NAME} 代码版本=${code_version}"
+          if [ "${tag_version}" != "${code_version}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} 与 core/__init__.py 的 __version__ (${code_version}) 不一致；先改版本号再打 tag"
+            exit 1
+          fi
+
   build:
     name: 构建产物
+    needs: guard
     uses: ./.github/workflows/_build.yml
     with:
       retention-days: 7
 
   release:
     name: 发布 GitHub Release
-    needs: build
+    needs: [guard, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

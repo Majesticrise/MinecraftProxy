@@ -1,6 +1,33 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-12-04（对应版本 2.5.2）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-12-05（对应版本 2.5.4）**，与当前代码一致。
+>
+> **自 2026-12-05 起的修订（第十四轮：CI 上 packaging_test 的两条路径断言失败）**：
+>
+> **一、根因是 8.3 短名，不是产品代码**。`core/paths.py:45` 的 `app_root()` 冻结时
+> 返回 `Path(sys.executable).resolve().parent`，`resolve()` 会把 8.3 短名展开成长名；
+> GitHub Actions 的 Windows runner 把 `%TEMP%` 写成
+> `C:\Users\RUNNER~1\AppData\Local\Temp`，而 `tests/packaging_test.py` 拿未解析的
+> `Path(tmp)` 去比较 → 长名 vs 短名必然不等。本机 `%TEMP%` 没有短名，所以本地一直绿、
+> 只在 CI 翻车（v2.5.3 的真实事故）。**改测试，不改产品**：`resolve()` 的语义是对的
+> （exe 可能通过短名 / 符号链接 / 相对路径启动）。
+>
+> **二、`tests/packaging_test.py` 33 → 40 断言**：`test_source_mode` /
+> `test_frozen_mode` / `test_frozen_fallback` 三处比较统一改成两侧 `resolve()`；
+> 新增 `test_frozen_short_path()`（用 `GetShortPathNameW` 造真实短名路径，并额外断言
+> 「短名父目录 ≠ 长名」以固化该差异；本机无短名时打印 `[跳过]` 并计 1 条）与
+> `test_frozen_dotted_path()`（`sub/../MinecraftProxy.exe` 折叠）；`test_workflows()`
+> 增加「release.yml 校验 tag 与 `__version__` 一致」。模块 docstring 补上
+> 「为什么所有与 `app_root()` 的比较都要先 `resolve()`」。
+>
+> **三、版本号漂移**：v2.5.3 的 exe 内部仍报 `2.5.2`（tag 与 `core.__version__` 脱钩）。
+> `core/__init__.py` 改为 `2.5.4`；`release.yml` 新增 `guard` job —— 用 `sed` 从
+> `core/__init__.py` 取 `__version__`（`tr -d '\r'` 兜住 CRLF），与 `${GITHUB_REF_NAME#v}`
+> 比对，不一致直接 `exit 1`，`build` / `release` 都 `needs: guard`。**不重打 v2.5.3**，
+> 下次发 `v2.5.4`。
+>
+> **四、本地复验**：20 套件 **1042 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
+> 各跑一次）；`ruff` / `mypy` 通过。CI 结果以推送后 `test` job 为准。
 >
 > **自 2026-12-04 起的修订（第十三轮：CI/CD 自动构建 onedir exe 与 agent jar）**：
 >
@@ -35,7 +62,7 @@
 > **五、新增 `tests/packaging_test.py`（33 断言）**：monkeypatch `sys.frozen` /
 > `sys.executable` / `sys._MEIPASS` 验证三套路径、不可写回退、doctor 进程内入口、
 > `--version`、`build_exe --dry-run`、spec 是 onedir、三个工作流配置。
-> 套件总数 19 → 20，断言 991 → 1035（含本次 cp1252 修复新增 11 条）。
+> 套件总数 19 → 20，断言 991 → 1035（含本次 cp1252 修复新增 11 条；第十四轮再加 7 条 → 40 断言 / 1042 总数）。
 >
 > **自 2026-12-04 起的修订（第十二轮：容器内容不因覆盖丢失 + 预检/编码缺陷）**：
 >
@@ -144,7 +171,7 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：20 套件 **1035 断言**全通过（第十二轮复验）；
+> **六、发布前自检（第十一轮）**：20 套件 **1042 断言**全通过（第十二/十三/十四轮复验）；
 > mypy **29 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
@@ -294,7 +321,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（20 套件 1035 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（20 套件 1042 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -359,7 +386,7 @@ MinecraftProxy/
 ├── .gitignore                   # [新增] 忽略产物与数据表缓存
 ├── .github/workflows/           # [新增] ci.yml / _build.yml / release.yml
 ├── core/                        # [新增] 程序内部模块（非对外库）
-│   ├── __init__.py              # 仅存放 __version__（2.5.2）
+│   ├── __init__.py              # 仅存放 __version__（2.5.4）
 │   ├── proxy.py                 # TCP 转发 + 会话生命周期
 │   ├── mirror.py                # [新增] 镜像模式服务端（agent 的明文帧 → 状态机）
 │   ├── protocol_json.py         # [新增] protocol.json 运行时解析（精确表 + 类型求值器）
@@ -912,7 +939,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（20 套件 / 1035 断言）
+python run_tests.py           # 预期：全部测试通过（20 套件 / 1042 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -1000,7 +1027,7 @@ tests/
 ├── version_encoding_test.py 303 行  # 跨版本编码边界（trustEdges / 高度图 NBT / 方块实体 NBT / 0 基枚举）
 ├── registry_fallback_test.py 247 行 # 注册表回退与模组方块（就近选版本 / 26.x 配置 / 降级告警）
 ├── chunk_dedup_test.py      327 行  # 分阶段重发去重（完成度 / 覆盖 / 容器补丁 / 内存上限 / 统计口径）
-├── packaging_test.py        205 行  # 打包与冻结路径（frozen 根目录 / doctor 入口 / --version / CI 配置）
+├── packaging_test.py        274 行  # 打包与冻结路径（frozen 根目录 / 8.3 短名 / doctor 入口 / --version / CI 配置）
 ├── spec_validator.py        529 行  # 独立规范校验（自写 NBT 读取器，对照真实世界）
 ├── audit.py                 157 行  # 能力边界审计（对照官方规范）
 └── fixtures/                        # 真实服务器抓包固件（.bin）
@@ -1029,7 +1056,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **1035 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1042 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -1051,9 +1078,9 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
 | `chunk_dedup_test.py` | 28 | ✅ 0 失败 |
-| `packaging_test.py` | 33 | ✅ 0 失败 |
+| `packaging_test.py` | 40 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **1035** | **0 失败** |
+| **合计** | **1042** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1180,6 +1207,18 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 > 路径）。现按两个候选路径探测，恢复运行且全部通过。
 
 ### 死代码清理记录
+
+**2026-12-05（第十四轮，2.5.4，20 套件 1042 断言、ruff、mypy 29 文件全部复验通过）**：
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| 三处路径比较改为两侧 `resolve()` | `tests/packaging_test.py` | `app_root()` 内部 `resolve()` 会展开 8.3 短名；CI 的 `%TEMP%` 是 `RUNNER~1` 形式，未解析的 `Path(tmp)` 必然不等（v2.5.3 的 2 条 CI 失败） |
+| 新增 `test_frozen_short_path()` | `tests/packaging_test.py` | 用 `GetShortPathNameW` 造真实短名路径复现 CI 形态；额外断言「短名父目录 ≠ 长名」；本机无短名时 `[跳过]` |
+| 新增 `test_frozen_dotted_path()` | `tests/packaging_test.py` | `sub/../MinecraftProxy.exe` 折叠为真实目录 |
+| 新增「release.yml 校验 tag」断言 | `tests/packaging_test.py` | 断言工作流里存在 `__version__` 与 `GITHUB_REF_NAME` 比对 |
+| `__version__` 2.5.2 → 2.5.4 | `core/__init__.py` | v2.5.3 的 exe 内部仍报 2.5.2（tag 与代码版本脱钩），本次纠正 |
+| 新增 `guard` job | `.github/workflows/release.yml` | `sed` 取 `__version__`（`tr -d '\r'` 兜 CRLF）与 `${GITHUB_REF_NAME#v}` 比对，不一致 `exit 1`；`build`/`release` 均 `needs: guard` |
+| 发布示例命令改为 `v2.5.4` | `README.md` | 并注明「tag 必须与 `__version__` 相同，否则 release job 直接失败」 |
 
 **2026-12-04（第十三轮，2.5.2，20 套件 1035 断言、ruff、mypy 29 文件全部复验通过）**：
 
@@ -1360,7 +1399,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（20 套件 / 1035 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（20 套件 / 1042 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
 - [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
@@ -1441,7 +1480,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-04 实测更新（20 套件 / 1035 断言 / mypy 29 文件）
+- [x] 测试与静态检查数字已按 2026-12-05 实测更新（20 套件 / 1042 断言 / mypy 29 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

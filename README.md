@@ -427,14 +427,14 @@ dist/MinecraftProxy/
 |---|---|---|
 | `ci.yml` | push 到 `main` / PR / 手动 | `lint`（ruff + mypy）、`test`（Windows + Linux × Python 3.10/3.11/3.12 跑 `run_tests.py`）、`build`（调用 `_build.yml`） |
 | `_build.yml` | 被上面两个工作流调用（`workflow_call`） | `exe`（windows-latest：先 `fetch_seed_data.py` 预取数据表再打包，上传 `MinecraftProxy-win64`）与 `agent`（ubuntu + temurin 17，`jar tf` 校验后上传 `mc-mirror-agent`） |
-| `release.yml` | push `v*` tag | 复用 `_build.yml`，用 `gh release create --generate-notes` 把 zip 与 jar 挂到 Release |
+| `release.yml` | push `v*` tag | 先校验 tag 与 `__version__` 一致，再复用 `_build.yml`，用 `gh release create --generate-notes` 把 zip 与 jar 挂到 Release |
 
 发布流程：
 
 ```bash
 # 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
-# 2) 提交后打 tag（tag 只负责触发，产物版本号以 core/__init__.py 为准）
-git tag v2.5.2 && git push origin v2.5.2
+# 2) 提交后打 tag（tag 必须与 __version__ 相同，否则 release job 直接失败）
+git tag v2.5.4 && git push origin v2.5.4
 ```
 
 `fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
@@ -448,7 +448,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 20 个套件共 1035 条断言，全部通过：
+当前 20 个套件共 1042 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -470,7 +470,7 @@ python tests/audit.py              # 能力边界审计
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
 | `chunk_dedup_test.py` | 28 | **分阶段重发去重**（完成度计算 / 只允许更高完成度覆盖 / 覆盖后容器内容不丢 / 去重表与容器补丁的内存上限 / 统计口径） |
-| `packaging_test.py` | 33 | **打包与冻结路径**（源码/冻结两套根目录 / 不可写回退 `%LOCALAPPDATA%` / doctor 进程内入口 / `--version` / 构建脚本 dry-run / spec 是 onedir / CI 工作流配置） |
+| `packaging_test.py` | 40 | **打包与冻结路径**（源码/冻结两套根目录 / 不可写回退 `%LOCALAPPDATA%` / **8.3 短名与 `..` 路径归一化** / doctor 进程内入口 / `--version` / 构建脚本 dry-run / spec 是 onedir / CI 工作流配置与 tag 版本校验） |
 | `spec_validator.py` | 104 | **独立**规范校验（自写 NBT 读取器，对照真实 1.21.10 世界） |
 
 > 注：`spec_validator.py` 依赖本地金样本数据（真实 1.21.10 世界 + 官方
