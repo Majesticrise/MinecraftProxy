@@ -59,8 +59,8 @@ LEGACY_BLOCK_NAMES: dict[int, str] = {
     24: "sandstone",
     25: "note_block",
     26: "red_bed",
-    27: "powered_rail",
-    28: "detector_rail",
+    27: "rail",
+    28: "powered_rail",
     29: "sticky_piston",
     30: "cobweb",
     31: "dead_bush",
@@ -98,7 +98,7 @@ LEGACY_BLOCK_NAMES: dict[int, str] = {
     63: "oak_sign",
     64: "oak_door",
     65: "ladder",
-    66: "rail",
+    66: "detector_rail",
     67: "cobblestone_stairs",
     68: "oak_wall_sign",
     69: "lever",
@@ -404,16 +404,303 @@ def legacy_block_name(block_id: int, metadata: int = 0) -> str | None:
     return LEGACY_BLOCK_NAMES.get(block_id)
 
 
+# --------------------------------------------------------------------------
+# metadata -> 现代方块属性（朝向 / 开关 / 等级等）
+# --------------------------------------------------------------------------
+# 1.12 的 metadata 只有 4 位，语义按「1.12 终版」实现；纯连接状态
+# （栅栏、玻璃板、铁栏杆、楼梯的内外角）在旧版由客户端按邻居计算，
+# metadata 里没有，导出后由游戏重新计算，这里不猜。
+_FACING_4 = ("north", "south", "west", "east")
+_HORIZONTAL_6 = ("down", "up", "north", "south", "west", "east")
+
+# 楼梯：0x1-0x2 朝向（0=east,1=west,2=south,3=north），0x4 上半
+_STAIR_IDS = {53, 67, 108, 109, 114, 128, 134, 135, 136, 156, 163, 164,
+              180, 203}
+
+
+def _stairs_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("east", "west", "south", "north")[meta & 3],
+        "half": "top" if meta & 4 else "bottom",
+    }
+
+
+def _slab_props(meta: int) -> dict[str, str]:
+    return {"type": "top" if meta & 8 else "bottom"}
+
+
+def _log_props(meta: int) -> dict[str, str]:
+    axis = ("y", "x", "z", "y")[(meta >> 2) & 3]
+    return {"axis": axis}
+
+
+def _trapdoor_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": _FACING_4[meta & 3],
+        "half": "top" if meta & 8 else "bottom",
+        "open": "true" if meta & 4 else "false",
+    }
+
+
+def _door_props(meta: int) -> dict[str, str]:
+    # 下半：0x1-0x2 朝向（0=east,1=south,2=west,3=north），0x4 开，0x8 上半
+    # 上半：0x1 铰链（1=右），0x2 充能，0x4-0x8 朝向
+    facing = ("east", "south", "west", "north")
+    if meta & 8:
+        return {
+            "facing": facing[(meta >> 2) & 3],
+            "half": "upper",
+            "hinge": "right" if meta & 1 else "left",
+        }
+    return {
+        "facing": facing[meta & 3],
+        "half": "lower",
+        "open": "true" if meta & 4 else "false",
+    }
+
+
+def _torch_rule(meta: int) -> tuple[str | None, dict[str, str]]:
+    if meta == 5 or meta == 0:
+        return None, {}
+    facing = {1: "east", 2: "west", 3: "south", 4: "north"}.get(meta & 7)
+    if facing is None:
+        return None, {}
+    return "wall_torch", {"facing": facing}
+
+
+def _redstone_torch_rule(meta: int) -> tuple[str | None, dict[str, str]]:
+    if meta in (0, 5):
+        return None, {}
+    facing = {1: "east", 2: "west", 3: "south", 4: "north"}.get(meta & 7)
+    if facing is None:
+        return None, {}
+    return "redstone_wall_torch", {"facing": facing}
+
+
+_RAIL_SHAPES = ("north_south", "east_west", "ascending_east", "ascending_west",
+                "ascending_north", "ascending_south", "south_east", "south_west",
+                "north_west", "north_east")
+
+
+def _rail_props(meta: int) -> dict[str, str]:
+    return {"shape": _RAIL_SHAPES[meta % len(_RAIL_SHAPES)]}
+
+
+def _repeater_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("north", "east", "south", "west")[(meta >> 2) & 3],
+        "delay": str((meta & 3) + 1),
+    }
+
+
+def _comparator_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("north", "east", "south", "west")[meta & 3],
+        "mode": "subtract" if meta & 4 else "compare",
+    }
+
+
+def _facing_meta_props(meta: int) -> dict[str, str]:
+    return {"facing": _HORIZONTAL_6[meta & 7]}
+
+
+def _snow_props(meta: int) -> dict[str, str]:
+    return {"layers": str((meta & 7) + 1)}
+
+
+def _cake_props(meta: int) -> dict[str, str]:
+    return {"bites": str(meta & 7)}
+
+
+def _farmland_props(meta: int) -> dict[str, str]:
+    return {"moisture": str(meta & 7)}
+
+
+def _age_props(meta: int) -> dict[str, str]:
+    return {"age": str(meta & 7)}
+
+
+def _nether_wart_props(meta: int) -> dict[str, str]:
+    return {"age": str(meta & 3)}
+
+
+def _cocoa_props(meta: int) -> dict[str, str]:
+    return {
+        "age": str((meta >> 2) & 3),
+        "facing": ("north", "east", "south", "west")[meta & 3],
+    }
+
+
+def _bed_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("south", "west", "north", "east")[meta & 3],
+        "part": "head" if meta & 8 else "foot",
+        "occupied": "true" if meta & 4 else "false",
+    }
+
+
+def _end_portal_frame_props(meta: int) -> dict[str, str]:
+    return {
+        "eye": "true" if meta & 4 else "false",
+        "facing": ("south", "west", "north", "east")[meta & 3],
+    }
+
+
+def _tripwire_hook_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("south", "west", "north", "east")[meta & 3],
+        "attached": "true" if meta & 4 else "false",
+        "powered": "true" if meta & 8 else "false",
+    }
+
+
+def _ladder_props(meta: int) -> dict[str, str]:
+    facing = {2: "north", 3: "south", 4: "west", 5: "east"}.get(meta & 7)
+    return {"facing": facing} if facing else {}
+
+
+def _fence_gate_props(meta: int) -> dict[str, str]:
+    return {
+        "facing": ("south", "west", "north", "east")[meta & 3],
+        "open": "true" if meta & 4 else "false",
+        "in_wall": "true" if meta & 8 else "false",
+    }
+
+
+def _glazed_props(meta: int) -> dict[str, str]:
+    return {"facing": ("south", "west", "north", "east")[meta & 3]}
+
+
+def _pumpkin_props(meta: int) -> dict[str, str]:
+    return {"facing": ("south", "west", "north", "east")[meta & 3]}
+
+
+def _hopper_props(meta: int) -> dict[str, str]:
+    facing = {0: "down", 2: "north", 3: "south", 4: "west", 5: "east"}.get(meta & 7)
+    return {"facing": facing} if facing else {}
+
+
+def _furnace_props(meta: int) -> dict[str, str]:
+    facing = {2: "north", 3: "south", 4: "west", 5: "east"}.get(meta & 7)
+    return {"facing": facing} if facing else {}
+
+
+def _piston_props(meta: int) -> dict[str, str]:
+    facing = _HORIZONTAL_6[meta & 7] if (meta & 7) < 6 else "north"
+    return {"facing": facing, "extended": "true" if meta & 8 else "false"}
+
+
+def _structure_props(meta: int) -> dict[str, str]:
+    return {"mode": ("save", "load", "corner", "data")[meta & 3]}
+
+
+# block_id -> (名称覆盖, 属性生成器)
+_LEGACY_STATE_RULES: dict[int, tuple[str | None, object]] = {
+    17: (None, _log_props),          # 橡木/云杉/白桦/丛林木
+    162: (None, _log_props),         # 金合欢/深色橡木
+    50: (None, _torch_rule),         # 火把
+    75: (None, _torch_rule),         # 红石火把（站立）
+    76: ("redstone_wall_torch", _redstone_torch_rule),  # 红石火把（墙）
+    63: ("oak_sign", lambda meta: {}),
+    68: ("oak_wall_sign", lambda meta: {}),
+    27: (None, _rail_props),         # 铁轨
+    28: (None, _rail_props),         # 探测铁轨
+    66: (None, _rail_props),         # 充能铁轨
+    157: (None, _rail_props),        # 激活铁轨
+    93: (None, _repeater_props),     # 红石中继器（未充能）
+    94: (None, _repeater_props),     # 红石中继器（充能）
+    149: (None, _comparator_props),  # 红石比较器（比较）
+    150: (None, _comparator_props),  # 红石比较器（减法）
+    54: (None, _furnace_props),      # 箱子
+    23: (None, _facing_meta_props),  # 发射器
+    158: (None, _facing_meta_props),  # 投掷器
+    61: (None, _furnace_props),      # 熔炉
+    62: (None, _furnace_props),      # 熔炉（点燃）
+    154: (None, _hopper_props),      # 漏斗
+    29: (None, _piston_props),       # 黏性活塞
+    33: (None, _piston_props),       # 活塞
+    86: (None, _pumpkin_props),      # 南瓜 / 南瓜灯
+    91: (None, _pumpkin_props),
+    26: (None, _bed_props),          # 床
+    78: (None, _snow_props),         # 雪层
+    92: (None, _cake_props),         # 蛋糕
+    60: (None, _farmland_props),     # 耕地
+    59: (None, _age_props),          # 小麦
+    141: (None, _age_props),         # 胡萝卜
+    142: (None, _age_props),         # 马铃薯
+    207: (None, _age_props),         # 甜菜根
+    115: (None, _nether_wart_props),  # 下界疣
+    127: (None, _cocoa_props),       # 可可豆
+    120: (None, _end_portal_frame_props),  # 末地传送门框架
+    131: (None, _tripwire_hook_props),     # 绊线钩
+    65: (None, _ladder_props),       # 梯子
+    107: (None, _fence_gate_props),  # 橡木栅栏门
+    183: (None, _fence_gate_props),
+    184: (None, _fence_gate_props),
+    185: (None, _fence_gate_props),
+    186: (None, _fence_gate_props),
+    187: (None, _fence_gate_props),
+    64: (None, _door_props),         # 橡木门
+    71: (None, _door_props),         # 铁门
+    193: (None, _door_props),
+    194: (None, _door_props),
+    195: (None, _door_props),
+    196: (None, _door_props),
+    197: (None, _door_props),
+    96: (None, _trapdoor_props),     # 橡木活板门
+    167: (None, _trapdoor_props),    # 铁活板门
+    255: (None, _structure_props),   # 结构方块
+}
+
+for _slab_id in (43, 44, 125, 126, 181, 182, 204, 205):
+    _LEGACY_STATE_RULES.setdefault(_slab_id, (None, _slab_props))
+for _stair_id in _STAIR_IDS:
+    _LEGACY_STATE_RULES.setdefault(_stair_id, (None, _stairs_props))
+for _glazed_id in range(235, 251):
+    _LEGACY_STATE_RULES.setdefault(_glazed_id, (None, _glazed_props))
+
+
+def legacy_block_state(
+    block_id: int, metadata: int
+) -> tuple[str | None, dict[str, str]]:
+    """
+    把 (block_id, metadata) 解析为 (现代方块名, 现代属性)。
+
+    名称返回 None 表示沿用 `legacy_block_name` 的结果；属性为空表示
+    该方块没有可还原的 metadata 语义（使用默认状态）。
+    """
+    base = legacy_block_name(block_id, metadata)
+    if base is None:
+        return None, {}
+    rule = _LEGACY_STATE_RULES.get(block_id)
+    if rule is None:
+        return base, {}
+    override, builder = rule
+    try:
+        if builder is _torch_rule or builder is _redstone_torch_rule:
+            name_override, props = builder(metadata & 0x0F)
+            return name_override or override or base, props
+        props = builder(metadata & 0x0F)  # type: ignore[operator]
+    except Exception:
+        return base, {}
+    if not isinstance(props, dict):
+        return base, {}
+    return override or base, props
+
+
 def legacy_state_id(block_id: int, metadata: int, registry) -> int | None:
     """
     把 (block_id, metadata) 解析为现代全局方块状态 ID。
 
     `registry` 需为已加载的 `BlockStateRegistry`；解析失败返回 None。
     """
-    name = legacy_block_name(block_id, metadata)
+    name, props = legacy_block_state(block_id, metadata)
     if name is None:
         return None
     if registry is None or not getattr(registry, "loaded", False):
         return None
-    result = registry.state_id_for_name(name)
+    if props and hasattr(registry, "state_id_for"):
+        result = registry.state_id_for(name, props)
+    else:
+        result = registry.state_id_for_name(name)
     return int(result) if result is not None else None

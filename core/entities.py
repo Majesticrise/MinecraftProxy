@@ -20,6 +20,7 @@ from typing import Any
 
 from . import nbt
 from .datatypes import PacketBuffer
+from .legacy_items import normalize_item_stack
 from .logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -240,9 +241,165 @@ class EntityTracker:
         except Exception:
             return False
 
+    def on_spawn_mob_legacy(self, payload: bytes,
+                            entity_names: dict[int, str]) -> bool:
+        """
+        Spawn Mob（1.8 ~ 1.12.2）：两种布局都试
+          * 1.8：VarInt eid, UByte type, 3×Int(定点 1/32), 3×UByte(朝向),
+            3×Short(速度), metadata（以 0x7F 结束）
+          * 1.9+：在 eid 后多了 UUID(16)
+        """
+        for with_uuid in (False, True):
+            if self._spawn_mob_legacy(payload, entity_names, with_uuid):
+                return True
+        return False
+
+    def _spawn_mob_legacy(self, payload: bytes, entity_names: dict[int, str],
+                          with_uuid: bool) -> bool:
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            uid = buf.read(16) if with_uuid else b"\x00" * 16
+            type_id = buf.read_ubyte()
+            x = buf.read_int() / 32.0
+            y = buf.read_int() / 32.0
+            z = buf.read_int() / 32.0
+            yaw = float(buf.read_ubyte())
+            pitch = float(buf.read_ubyte())
+            buf.read_ubyte()   # 头部朝向
+            buf.read_short()
+            buf.read_short()
+            buf.read_short()
+            if not _skip_legacy_metadata(buf) or not buf.at_end():
+                return False
+            type_name = entity_names.get(type_id)
+            if not type_name:
+                return False
+            self._remember(eid, type_name, uid, x, y, z, yaw, pitch)
+            return True
+        except Exception:
+            return False
+
+    def on_spawn_object_legacy(self, payload: bytes,
+                               entity_names: dict[int, str]) -> bool:
+        """
+        Spawn Object（1.8 ~ 1.12.2）：两种布局都试
+          * 1.8：VarInt eid, Byte type, 3×Int(x,y,z 定点 1/32), Byte pitch,
+            Byte yaw, Int data, [3×Short 速度]（1.8 的 data=0 时省略）
+          * 1.9+：在 eid 后多了 UUID(16)，且速度总在
+        """
+        for with_uuid in (False, True):
+            if self._spawn_object_legacy(payload, entity_names, with_uuid):
+                return True
+        return False
+
+    def _spawn_object_legacy(self, payload: bytes,
+                             entity_names: dict[int, str],
+                             with_uuid: bool) -> bool:
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            uid = buf.read(16) if with_uuid else b"\x00" * 16
+            type_id = buf.read_ubyte()
+            x = buf.read_int() / 32.0
+            y = buf.read_int() / 32.0
+            z = buf.read_int() / 32.0
+            pitch = float(buf.read_ubyte())
+            yaw = float(buf.read_ubyte())
+            buf.read_int()    # data（箭的暴击/物品展示框的旋转等，暂不使用）
+            if buf.remaining == 6:
+                buf.read_short()
+                buf.read_short()
+                buf.read_short()
+            elif buf.remaining != 0:
+                return False
+            type_name = entity_names.get(type_id)
+            if not type_name:
+                return False
+            self._remember(eid, type_name, uid, x, y, z, yaw, pitch)
+            return True
+        except Exception:
+            return False
+
+    def on_spawn_player_legacy(self, payload: bytes) -> bool:
+        """
+        Spawn Player（1.8 ~ 1.12.2）：
+          VarInt eid, UUID(16), 3×Int(x,y,z 定点 1/32), Byte yaw, Byte pitch,
+          metadata（忽略尾部）
+        """
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            uid = buf.read(16)
+            x = buf.read_int() / 32.0
+            y = buf.read_int() / 32.0
+            z = buf.read_int() / 32.0
+            yaw = float(buf.read_ubyte())
+            pitch = float(buf.read_ubyte())
+            self._remember(eid, "minecraft:player", uid, x, y, z, yaw, pitch)
+            return True
+        except Exception:
+            return False
+
+    def on_entity_metadata_legacy(self, payload: bytes,
+                                  item_names: dict[int, str]) -> bool:
+        """
+        Entity Metadata（1.8 ~ 1.12.2）：
+          VarInt eid + [(UByte index)(UByte type)(value)]×n + 0x7F
+
+        只提取展示框：index 8 = 物品（旧版槽位），index 9 = 旋转。
+        类型编号：0 byte / 1 short / 2 int / 3 float / 4 string / 5 slot /
+        6 int×3 / 7 float×3。
+        """
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            entry = self._entities.get(eid)
+            if entry is None:
+                return True
+            _dimension, record = entry
+            is_frame = any(t in record.type_name for t in _FRAME_TYPES)
+            while not buf.at_end():
+                index = buf.read_ubyte()
+                if index == 0x7F:
+                    return True
+                mtype = buf.read_ubyte()
+                if mtype == 0:
+                    value = buf.read_byte()
+                    if is_frame and index == 9:
+                        record.extra["frame_rotation"] = int(value)
+                elif mtype == 1:
+                    buf.read_short()
+                elif mtype == 2:
+                    buf.read_int()
+                elif mtype == 3:
+                    buf.read_float()
+                elif mtype == 4:
+                    buf.read_string(32767)
+                elif mtype == 5:
+                    item = _read_legacy_slot(buf, item_names)
+                    if is_frame and index == 8 and item is not None:
+                        record.extra["frame_item"] = item
+                elif mtype == 6:
+                    buf.read_int()
+                    buf.read_int()
+                    buf.read_int()
+                elif mtype == 7:
+                    buf.read_float()
+                    buf.read_float()
+                    buf.read_float()
+                else:
+                    return False
+            return True
+        except Exception:
+            return False
+
     def _remember(self, eid: int, type_name: str, uid: bytes,
                   x: float, y: float, z: float, yaw: float, pitch: float,
                   dimension: str | None = None) -> None:
+        if type_name and ":" not in type_name:
+            # 名称表里的值不带命名空间，写进现代实体 NBT 前补上
+            type_name = "minecraft:" + type_name
         if len(self._entities) >= MAX_ENTITIES and eid not in self._entities:
             oldest = next(iter(self._entities))
             self._entities.pop(oldest, None)
@@ -298,6 +455,62 @@ def set_current_dimension(name: str) -> None:
     _current_dimension[0] = name
 
 
+def _skip_legacy_metadata(buf: PacketBuffer) -> bool:
+    """跳过 1.8 ~ 1.12.2 的 Entity Metadata（UByte index/type 循环，0x7F 结束）"""
+    while not buf.at_end():
+        index = buf.read_ubyte()
+        if index == 0x7F:
+            return True
+        mtype = buf.read_ubyte()
+        if mtype == 0:
+            buf.read_byte()
+        elif mtype == 1:
+            buf.read_short()
+        elif mtype == 2:
+            buf.read_int()
+        elif mtype == 3:
+            buf.read_float()
+        elif mtype == 4:
+            buf.read_string(32767)
+        elif mtype == 5:
+            _read_legacy_slot(buf)
+        elif mtype == 6:
+            buf.read_int()
+            buf.read_int()
+            buf.read_int()
+        elif mtype == 7:
+            buf.read_float()
+            buf.read_float()
+            buf.read_float()
+        else:
+            return False
+    return False
+
+
+def _read_legacy_slot(buf: PacketBuffer,
+                      item_names: dict[int, str] | None = None) -> dict | None:
+    """
+    读取 1.8 ~ 1.12.2 的槽位：Short id(-1 为空) + Byte count + Short damage
+    + 可选 NBT。返回现代格式物品（id 已转资源名、Damage 已移入 tag）。
+    """
+    item_id = buf.read_short()
+    if item_id == -1:
+        return None
+    count = buf.read_byte()
+    damage = buf.read_short()
+    item: dict[str, Any] = {"id": item_id, "Count": count, "Damage": damage}
+    saved = buf.offset
+    try:
+        value, end = nbt.parse_named_tag(buf.data, buf.offset)
+        if isinstance(value, dict) and value:
+            item["tag"] = value
+            buf.offset = end
+    except Exception:
+        buf.offset = saved
+    normalized = normalize_item_stack(item, item_names)
+    return normalized if normalized is not None else item
+
+
 def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "id": nbt.String(rec.type_name),
@@ -340,7 +553,7 @@ def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     if any(t in rec.type_name for t in _FRAME_TYPES):
         # 展示框朝向/旋转：Facing 必须补，否则导出后朝向错乱
         entry["Facing"] = nbt.Byte(_frame_facing(rec.yaw))
-        entry["ItemRotation"] = nbt.Byte(0)
+        entry["ItemRotation"] = nbt.Byte(int(rec.extra.get("frame_rotation", 0)) % 8)
         entry["Invisible"] = nbt.Byte(0)
         if "glow_item_frame" not in rec.type_name:
             entry["Fixed"] = nbt.Byte(0)

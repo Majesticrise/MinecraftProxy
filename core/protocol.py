@@ -34,6 +34,7 @@ from .chunk_format import (
     parse_caves_chunk_data_packet,
     parse_chunk_data_packet,
     parse_flattened_chunk_data_packet,
+    parse_legacy_block_entity_data_packet,
     parse_legacy_chunk_data_packet,
     parse_legacy_map_chunk_bulk_packet,
     parse_mid_chunk_data_packet,
@@ -804,7 +805,9 @@ class ProtocolParser:
         if family == "legacy":
             return parse_legacy_chunk_data_packet(payload, registry=self.registry)
         if family == "mid":
-            return parse_mid_chunk_data_packet(payload, registry=self.registry)
+            return parse_mid_chunk_data_packet(
+                payload, registry=self.registry, item_names=self._items_table()
+            )
         if family == "flattened":
             # 1.16 与 1.17 的区块头不同：1.17 去掉了 groundUp，bitMap 改为 i64[]varint
             is_1_17 = (
@@ -954,8 +957,15 @@ class ProtocolParser:
             pass
 
     def _on_block_entity_data(self, payload: bytes) -> None:
-        entity = parse_block_entity_data_packet(
-            payload, protocol_version=self.protocol_version)
+        if self.chunk_family in ("legacy", "mid"):
+            entity = parse_legacy_block_entity_data_packet(
+                payload, item_names=self._items_table())
+            if entity is None:
+                entity = parse_block_entity_data_packet(
+                    payload, protocol_version=self.protocol_version)
+        else:
+            entity = parse_block_entity_data_packet(
+                payload, protocol_version=self.protocol_version)
         if entity is None:
             return
         key = (self.dimension_name, entity["chunk_x"], entity["chunk_z"])
@@ -1138,10 +1148,28 @@ class ProtocolParser:
         self.map_collector.on_map_data(payload)
 
     def _on_spawn_entity(self, payload: bytes) -> None:
+        """Spawn Entity（1.13+ 精确表名）；旧版家族由 Spawn Mob/Object 分派"""
         self.entity_tracker.on_spawn_entity(payload, self._entity_table())
 
+    def _on_spawn_mob(self, payload: bytes) -> None:
+        """Spawn Mob（1.8 ~ 1.12.2）：旧版家族走旧格式解析"""
+        if self.chunk_family in ("legacy", "mid"):
+            self.entity_tracker.on_spawn_mob_legacy(payload, self._entity_table())
+        else:
+            self.entity_tracker.on_spawn_entity(payload, self._entity_table())
+
+    def _on_spawn_object(self, payload: bytes) -> None:
+        """Spawn Object（1.8 ~ 1.12.2）：旧版家族走旧格式解析"""
+        if self.chunk_family in ("legacy", "mid"):
+            self.entity_tracker.on_spawn_object_legacy(payload, self._entity_table())
+        else:
+            self.entity_tracker.on_spawn_entity(payload, self._entity_table())
+
     def _on_spawn_player(self, payload: bytes) -> None:
-        self.entity_tracker.on_spawn_player(payload)
+        if self.chunk_family in ("legacy", "mid"):
+            self.entity_tracker.on_spawn_player_legacy(payload)
+        else:
+            self.entity_tracker.on_spawn_player(payload)
 
     def _on_entity_destroy(self, payload: bytes) -> None:
         self.entity_tracker.on_destroy_entities(payload)
@@ -1156,6 +1184,10 @@ class ProtocolParser:
 
     def _on_entity_metadata(self, payload: bytes) -> None:
         """Entity Metadata：生物血量 / 展示框内容"""
+        if (self.chunk_family in ("legacy", "mid")
+                and self.entity_tracker.on_entity_metadata_legacy(
+                    payload, self._items_table())):
+            return
         self.entity_tracker.on_entity_metadata(
             payload, self._items_table(), evaluator=self._proto_evaluator)
 

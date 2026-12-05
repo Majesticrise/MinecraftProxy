@@ -1,0 +1,561 @@
+"""
+1.12 兼容补齐回归测试
+
+背景（2026-12-05）
+-----------------
+导出的世界固定是现代 Anvil（DataVersion 由协议版本决定，1.12.2 写 2975），
+但旧版协议的内容此前有四块没接上：
+
+  1. 1.12 区块与方块实体里的物品是数字 id（`Items: [{id: 264, Damage: 0}]`），
+     现代 NBT 要求资源名 + tag.Damage；
+  2. 1.12 的实体包（Spawn Mob / Spawn Object / Spawn Player / Entity Metadata）
+     布局与 1.13+ 不同，此前完全没有捕获；
+  3. 1.12 的 Update Block Entity 是 Position + action + NBT，此前只认 1.16+；
+  4. 方块 metadata 里的朝向/开关等语义没有还原成现代 Properties。
+
+本测试覆盖上述四项（不联网：方块注册表用仓库内的 blocks_760.json）。
+"""
+
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import core.nbt as nbt
+from core.block_registry import BlockStateRegistry
+from core.chunk_format import (
+    _parse_mid_block_entities,
+    parse_legacy_block_entity_data_packet,
+    parse_mid_chunk_data_packet,
+)
+from core.datatypes import PacketBuffer, write_varint
+from core.entities import EntityTracker
+from core.legacy_blocks import legacy_block_state, legacy_state_id
+from core.legacy_items import (
+    LEGACY_TILE_IDS,
+    normalize_block_entity,
+    normalize_item_id,
+    normalize_item_list,
+    normalize_item_stack,
+    normalize_legacy_nbt_tree,
+)
+from core.packet_ids import detect_play_clientbound
+
+PASS = 0
+FAIL = 0
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_REGISTRY = BlockStateRegistry.from_file(
+    os.path.join(_ROOT, "core", "data", "blocks_760.json"))
+
+
+def check(label, condition, extra=""):
+    global PASS, FAIL
+    if condition:
+        PASS += 1
+        print(f"  [OK]   {label}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {label}" + (f"  ({extra})" if extra else ""))
+
+
+# --------------------------------------------------------------------------
+# 1. 物品数字 id 归一化
+# --------------------------------------------------------------------------
+def test_item_normalization():
+    print("\n== 旧版物品 -> 现代资源名 ==")
+    names = {264: "diamond", 35: "wool", 276: "diamond_sword"}
+
+    check("数字 id 转资源名", normalize_item_id(264, names) == "minecraft:diamond")
+    check("未收录 id 用占位名",
+          normalize_item_id(9999, names) == "minecraft:unknown_9999")
+    check("已是资源名时幂等",
+          normalize_item_id("minecraft:stone", names) == "minecraft:stone")
+
+    stack = normalize_item_stack({"id": 264, "Count": 2, "Damage": 0}, names)
+    check("物品栈 id 已转换", stack["id"] == "minecraft:diamond")
+    check("Damage=0 不写 tag", "tag" not in stack)
+
+    stack = normalize_item_stack({"id": 276, "Count": 1, "Damage": 7}, names)
+    check("Damage 非 0 移入 tag", stack.get("tag", {}).get("Damage") == 7)
+
+    check("空槽位保持 None", normalize_item_stack(None, names) is None)
+
+    be = normalize_block_entity({
+        "id": "Chest",
+        "x": nbt.Int(1), "y": nbt.Int(2), "z": nbt.Int(3),
+        "Items": [{"id": 264, "Count": 1, "Damage": 0}],
+    }, names)
+    check("方块实体 id 规整", be["id"] == "minecraft:chest")
+    check("方块实体 Items 已转换", be["Items"][0]["id"] == "minecraft:diamond")
+    check("1.9 旧 id 表命中", LEGACY_TILE_IDS["chest"] == "minecraft:chest")
+
+    be = normalize_block_entity({
+        "id": "minecraft:chest",
+        "Items": [{"id": "minecraft:stone", "Count": 1}],
+    }, names)
+    check("已规整的方块实体保持原样",
+          be["id"] == "minecraft:chest"
+          and be["Items"][0]["id"] == "minecraft:stone")
+
+    tree = normalize_legacy_nbt_tree(
+        {"Items": [{"id": 35, "Count": 1, "Damage": 14}]}, names)
+    check("递归归一化嵌套物品",
+          tree["Items"][0]["id"] == "minecraft:wool")
+
+    # 回归：Items 里出现「非物品栈」条目时不能丢数据
+    # （曾把无 id 的嵌套结构交给 normalize_item_stack，返回 None 后被丢弃）
+    mixed = normalize_item_list(
+        [None, {"id": 264, "Count": 1}, {"nested": {"a": 1}}, "raw"], names)
+    check("空槽位仍为 None", mixed[0] is None)
+    check("正常物品栈被转换", mixed[1]["id"] == "minecraft:diamond")
+    check("无 id 的嵌套结构原样保留（不丢数据）",
+          mixed[2] == {"nested": {"a": 1}}, f"{mixed[2]!r}")
+    check("非 dict 条目原样保留", mixed[3] == "raw")
+
+    # 回归：多层嵌套的 Items 应逐层递归转换，而不是外层被当成物品栈吞掉
+    nested = {"Items": [{"Items": [{"Items": [
+        {"id": 264, "Count": 1, "Damage": 0}]}]}]}
+    result = normalize_legacy_nbt_tree(nested, names)
+    level = result
+    for _ in range(3):
+        level = level["Items"][0]
+    check("三层嵌套 Items 的最内层已转换",
+          isinstance(level, dict) and level.get("id") == "minecraft:diamond",
+          f"{level!r}")
+
+    # 回归：id 存在但归一化失败（None / True / 非法类型）时保留原条目
+    for bad in ({"id": None}, {"id": True}):
+        out = normalize_item_list([bad], names)
+        check(f"非法 id {bad['id']!r} 保留原条目（不丢数据）",
+              out[0] == bad, f"{out[0]!r}")
+
+    # 回归：潜影盒内容物（tag.BlockEntityTag.Items）也要递归转换
+    shulker = {
+        "id": 219, "Count": nbt.Byte(1),
+        "tag": {"BlockEntityTag": {
+            "id": "ShulkerBox",
+            "Items": [{"id": 264, "Count": nbt.Byte(5), "Damage": 0,
+                       "Slot": nbt.Byte(0)}],
+        }},
+    }
+    box = normalize_item_list([shulker], {219: "white_shulker_box",
+                                          264: "diamond"})[0]
+    inner = box["tag"]["BlockEntityTag"]
+    check("潜影盒外层 id 已转换",
+          box["id"] == "minecraft:white_shulker_box", f"{box['id']!r}")
+    check("潜影盒 BlockEntityTag.id 已规整",
+          inner["id"] == "minecraft:shulker_box", f"{inner['id']!r}")
+    check("潜影盒内容物已转换",
+          inner["Items"][0]["id"] == "minecraft:diamond",
+          f"{inner['Items'][0]['id']!r}")
+
+    # 回归：normalize_block_entity 与 normalize_legacy_nbt_tree 行为一致
+    be_input = {"id": "Chest", "Items": [
+        {"id": 264, "Count": nbt.Byte(1), "Damage": nbt.Short(0)}]}
+    via_be = normalize_block_entity(be_input, names)
+    via_tree = normalize_legacy_nbt_tree(be_input, names)
+    check("方块实体两条路径结果一致", via_be == via_tree,
+          f"{via_be} vs {via_tree}")
+    check("两条路径都规整了方块实体 id",
+          via_be["id"] == "minecraft:chest" and via_tree["id"] == "minecraft:chest")
+
+    # 回归：LEGACY_TILE_IDS 的目标值必须是真实存在的 BlockEntityType 注册名。
+    # 曾把刷怪笼写成 minecraft:spawner（不存在，客户端整条丢弃）。
+    # 基准取自 1.21.10 数据生成器的 registries.json（49 项）。
+    _VALID_BE = {
+        "minecraft:banner", "minecraft:barrel", "minecraft:beacon",
+        "minecraft:bed", "minecraft:beehive", "minecraft:bell",
+        "minecraft:blast_furnace", "minecraft:brewing_stand",
+        "minecraft:brushable_block", "minecraft:calibrated_sculk_sensor",
+        "minecraft:campfire", "minecraft:chest", "minecraft:chiseled_bookshelf",
+        "minecraft:command_block", "minecraft:comparator", "minecraft:conduit",
+        "minecraft:crafter", "minecraft:creaking_heart",
+        "minecraft:daylight_detector", "minecraft:decorated_pot",
+        "minecraft:dispenser", "minecraft:dropper",
+        "minecraft:enchanting_table", "minecraft:end_gateway",
+        "minecraft:end_portal", "minecraft:ender_chest", "minecraft:furnace",
+        "minecraft:hanging_sign", "minecraft:hopper", "minecraft:jigsaw",
+        "minecraft:jukebox", "minecraft:lectern", "minecraft:mob_spawner",
+        "minecraft:piston", "minecraft:sculk_catalyst", "minecraft:sculk_sensor",
+        "minecraft:sculk_shrieker", "minecraft:shelf", "minecraft:shulker_box",
+        "minecraft:sign", "minecraft:skull", "minecraft:smoker",
+        "minecraft:structure_block", "minecraft:test_block",
+        "minecraft:test_instance_block", "minecraft:trapped_chest",
+        "minecraft:trial_spawner", "minecraft:vault",
+    }
+    illegal = {k: v for k, v in LEGACY_TILE_IDS.items()
+               if v is not None and v not in _VALID_BE}
+    check("所有目标值都是合法 BlockEntityType 注册名",
+          not illegal, f"{illegal}")
+    check("刷怪笼映射到 mob_spawner（不是 spawner）",
+          LEGACY_TILE_IDS.get("mobspawner") == "minecraft:mob_spawner")
+
+    # 1.13 移除了 cauldron / flower_pot / noteblock 的方块实体：
+    # 值为 None 表示「应丢弃」，不能写出非法 id
+    for removed in ("cauldron", "flowerpot", "flower_pot", "note", "noteblock"):
+        check(f"{removed} 标记为已移除（值为 None）",
+              LEGACY_TILE_IDS.get(removed, "missing") is None,
+              f"{LEGACY_TILE_IDS.get(removed, 'missing')!r}")
+        check(f"{removed} 的方块实体被丢弃",
+              normalize_block_entity({"id": removed.title(), "Items": []},
+                                     names) is None)
+
+    # 保留的方块实体仍正常规整
+    for src, expected in (("Chest", "minecraft:chest"),
+                          ("MobSpawner", "minecraft:mob_spawner"),
+                          ("ShulkerBox", "minecraft:shulker_box")):
+        out = normalize_block_entity({"id": src, "Items": []}, names)
+        check(f"{src} -> {expected}",
+              out is not None and out["id"] == expected,
+              f"{out['id'] if out else None}")
+
+    # 模组方块 id 不在表里，不应被改动或丢弃
+    mod = normalize_block_entity({"id": "MyModBlock", "Items": []}, names)
+    check("未知模组方块 id 保持原样",
+          mod is not None and mod["id"] == "MyModBlock")
+
+    # 回归：刷怪笼的目标是 minecraft:mob_spawner（不是不存在的 spawner）
+    spawner = normalize_block_entity({"id": "MobSpawner"}, names)
+    check("刷怪笼方块实体 id 规整为 mob_spawner",
+          spawner["id"] == "minecraft:mob_spawner", f"{spawner['id']!r}")
+    spawner_tree = normalize_legacy_nbt_tree({"id": "MobSpawner"}, names)
+    check("tree 路径同样规整为 mob_spawner",
+          spawner_tree["id"] == "minecraft:mob_spawner",
+          f"{spawner_tree['id']!r}")
+
+    # 回归：嵌套 / 列表里的「已移除方块实体」要被摘掉，不能把 None 写进 NBT
+    nested = normalize_legacy_nbt_tree(
+        {"tag": {"BlockEntityTag": {"id": "Cauldron"}}}, names)
+    check("嵌套的已移除方块实体整条摘掉",
+          nested == {"tag": {}}, f"{nested!r}")
+    listed = normalize_legacy_nbt_tree(
+        {"list": [{"id": "flower_pot"}, {"a": 1}]}, names)
+    check("列表里的已移除方块实体被跳过",
+          listed == {"list": [{"a": 1}]}, f"{listed!r}")
+
+    # 调用方：mid 区块解析时直接跳过（不进 block_entities）
+    raw_be = write_varint(1) + nbt.build_root(
+        {"id": "Cauldron", "x": nbt.Int(3), "y": nbt.Int(64), "z": nbt.Int(5)})
+    kept = _parse_mid_block_entities(PacketBuffer(raw_be), names)
+    check("mid 区块跳过已移除的方块实体", kept == [], f"{kept!r}")
+
+    # 潜影盒：内容物在 tag.BlockEntityTag.Items 里，旧版同样是数字 id
+    names[219] = "shulker_box"
+    box = normalize_item_stack({
+        "id": 219, "Count": 1,
+        "tag": {"BlockEntityTag": {"Items": [{"id": 264, "Count": 1}]}},
+    }, names)
+    check("潜影盒内容物已递归转换",
+          box["tag"]["BlockEntityTag"]["Items"][0]["id"] == "minecraft:diamond",
+          f"{box['tag']}")
+
+    be = normalize_block_entity({
+        "id": "Chest",
+        "Items": [{"id": 219, "Count": 1,
+                   "tag": {"BlockEntityTag": {"Items": [{"id": 264}]}}},
+                  {"nested": {"a": 1}}],
+    }, names)
+    check("方块实体路径也递归潜影盒",
+          be["Items"][0]["tag"]["BlockEntityTag"]["Items"][0]["id"]
+          == "minecraft:diamond")
+    check("方块实体里无 id 条目原样保留",
+          be["Items"][1] == {"nested": {"a": 1}})
+
+    bad = normalize_legacy_nbt_tree({"Items": [{"id": None, "Count": 1}]}, names)
+    check("非法 id 不变成空槽",
+          bad["Items"][0] == {"id": None, "Count": 1}, f"{bad['Items'][0]!r}")
+
+
+# --------------------------------------------------------------------------
+# 2. mid 区块（1.9 ~ 1.12.2）：物品 + metadata 属性
+# --------------------------------------------------------------------------
+def _pack_spanning(values, bits):
+    long_count = (len(values) * bits + 63) // 64
+    longs = [0] * long_count
+    mask = (1 << bits) - 1
+    for i, value in enumerate(values):
+        start = i * bits
+        lo = start // 64
+        offset = start % 64
+        longs[lo] |= ((value & mask) << offset) & 0xFFFFFFFFFFFFFFFF
+        if offset + bits > 64:
+            longs[lo + 1] |= (value & mask) >> (64 - offset)
+    return longs
+
+
+def build_mid_section(indices, palette, bpe, has_sky=True):
+    out = bytearray()
+    out += bytes([bpe])
+    out += write_varint(len(palette))
+    for entry in palette:
+        out += write_varint(entry)
+    longs = _pack_spanning(indices, bpe)
+    assert len(longs) == 64 * bpe
+    out += write_varint(len(longs))
+    for value in longs:
+        out += struct.pack(">Q", value)
+    out += bytes([0x11]) * 2048
+    if has_sky:
+        out += bytes([0xFF]) * 2048
+    return bytes(out)
+
+
+def build_mid_chunk(cx, cz, palette, indices, block_entities=()):
+    data = build_mid_section(indices, palette, bpe=5)
+    data += bytes([1]) * 256
+    payload = bytearray()
+    payload += struct.pack(">i", cx) + struct.pack(">i", cz)
+    payload += bytes([1])
+    payload += write_varint(0x0001)
+    payload += write_varint(len(data))
+    payload += data
+    payload += write_varint(len(block_entities))
+    for entity in block_entities:
+        payload += nbt.build_root(entity, "")
+    return bytes(payload)
+
+
+def test_mid_chunk():
+    print("\n== 1.12 区块：物品与 metadata ==")
+    palette = [0, (17 << 4) | 4, (53 << 4) | 3]   # 空气 / 橡木原木(轴 x) / 楼梯(朝北)
+    indices = [0] * 4096
+    indices[0] = 1
+    indices[1] = 2
+    chest = {
+        "id": nbt.String("Chest"),
+        "x": nbt.Int(0), "y": nbt.Int(64), "z": nbt.Int(0),
+        "Items": nbt.List(nbt.TAG_COMPOUND, [nbt.compound({
+            "id": nbt.Short(264), "Count": nbt.Byte(1), "Damage": nbt.Short(0),
+        })]),
+    }
+    payload = build_mid_chunk(0, 0, palette, indices, block_entities=[chest])
+    chunk = parse_mid_chunk_data_packet(payload, registry=_REGISTRY,
+                                        item_names={264: "diamond"})
+    check("mid 区块解析成功", chunk is not None)
+    if chunk is None:
+        return
+
+    section = chunk.sections[0]
+    expected_log = _REGISTRY.state_id_for("oak_log", {"axis": "x"})
+    expected_stairs = _REGISTRY.state_id_for(
+        "oak_stairs", {"facing": "north", "half": "bottom"})
+    check("原木轴已还原", expected_log in section.block_palette)
+    check("楼梯朝向已还原", expected_stairs in section.block_palette)
+
+    entry = chunk.block_entities[0]
+    check("方块实体 id 已规整",
+          entry["nbt"]["id"] == "minecraft:chest")
+    check("方块实体物品已转资源名",
+          entry["nbt"]["Items"][0]["id"] == "minecraft:diamond")
+
+
+# --------------------------------------------------------------------------
+# 3. 1.12 Update Block Entity
+# --------------------------------------------------------------------------
+def _pack_position(x, y, z):
+    return ((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)
+
+
+def test_legacy_block_entity_packet():
+    print("\n== 1.12 Update Block Entity ==")
+    sign = {
+        "id": nbt.String("Sign"),
+        "x": nbt.Int(3), "y": nbt.Int(70), "z": nbt.Int(-2),
+        "Text1": nbt.String('{"text":"hello"}'),
+    }
+    payload = (struct.pack(">Q", _pack_position(3, 70, -2))
+               + bytes([1]) + nbt.build_root(sign, ""))
+    parsed = parse_legacy_block_entity_data_packet(payload)
+    check("旧版方块实体包解析成功", parsed is not None)
+    if parsed is None:
+        return
+    check("坐标正确", (parsed["x"], parsed["y"], parsed["z"]) == (3, 70, -2))
+    check("type_id 来自 action", parsed["type_id"] == 1)
+    check("NBT 已规整", parsed["nbt"]["id"] == "minecraft:sign")
+
+    no_nbt = struct.pack(">Q", _pack_position(0, 64, 0)) + bytes([1])
+    check("无 NBT 的 action 也接受",
+          parse_legacy_block_entity_data_packet(no_nbt) is not None)
+
+
+# --------------------------------------------------------------------------
+# 4. 旧版实体包
+# --------------------------------------------------------------------------
+def _varint(value):
+    return write_varint(value)
+
+
+def _spawn_mob_payload(eid=5, type_id=54, x=32.0, y=64.0, z=32.0,
+                       with_uuid=False, metadata=b"\x7f"):
+    out = bytearray(_varint(eid))
+    if with_uuid:
+        out += bytes(range(16))
+    out += bytes([type_id])
+    out += struct.pack(">iii", int(x * 32), int(y * 32), int(z * 32))
+    out += bytes([128, 0, 0])          # yaw / pitch / head
+    out += struct.pack(">hhh", 0, 0, 0)
+    out += metadata
+    return bytes(out)
+
+
+def _spawn_object_payload(eid=7, type_id=71, x=32.0, y=64.0, z=32.0,
+                          with_uuid=False, data=0):
+    out = bytearray(_varint(eid))
+    if with_uuid:
+        out += bytes(range(16))
+    out += bytes([type_id])
+    out += struct.pack(">iii", int(x * 32), int(y * 32), int(z * 32))
+    out += bytes([0, 128])
+    out += struct.pack(">i", data)
+    out += struct.pack(">hhh", 0, 0, 0)
+    return bytes(out)
+
+
+def _spawn_player_payload(eid=9, x=32.0, y=64.0, z=32.0):
+    return (_varint(eid) + bytes(range(16))
+            + struct.pack(">iii", int(x * 32), int(y * 32), int(z * 32))
+            + bytes([128, 0]) + b"\x7f")
+
+
+def test_legacy_entities():
+    print("\n== 1.12 实体包 ==")
+    names = {54: "zombie", 71: "item_frame"}
+
+    tracker = EntityTracker()
+    check("1.8 Spawn Mob 解析",
+          tracker.on_spawn_mob_legacy(_spawn_mob_payload(), names))
+    rec = tracker._entities[5][1]
+    check("僵尸位置正确", (rec.x, rec.y, rec.z) == (32.0, 64.0, 32.0))
+    check("僵尸类型正确", rec.type_name == "minecraft:zombie")
+
+    check("1.9+ Spawn Mob（带 UUID）解析",
+          tracker.on_spawn_mob_legacy(
+              _spawn_mob_payload(eid=6, with_uuid=True), names))
+    check("UUID 已读取", tracker._entities[6][1].uuid_bytes == bytes(range(16)))
+
+    check("1.8 Spawn Object 解析",
+          tracker.on_spawn_object_legacy(_spawn_object_payload(), names))
+    check("展示框类型正确",
+          tracker._entities[7][1].type_name == "minecraft:item_frame")
+
+    check("1.9+ Spawn Object（带 UUID）解析",
+          tracker.on_spawn_object_legacy(
+              _spawn_object_payload(eid=8, with_uuid=True), names))
+
+    check("Spawn Player 解析",
+          tracker.on_spawn_player_legacy(_spawn_player_payload()))
+    check("玩家类型正确",
+          tracker._entities[9][1].type_name == "minecraft:player")
+
+    # Entity Metadata：index 8 = 物品（槽位），index 9 = 旋转
+    meta = bytearray(_varint(7))
+    meta += bytes([8, 5]) + struct.pack(">hbh", 264, 1, 0)   # 槽位：钻石
+    meta += bytes([9, 0, 2])                                  # 旋转 = 2
+    meta += b"\x7f"
+    check("旧版 Entity Metadata 解析",
+          tracker.on_entity_metadata_legacy(bytes(meta), {264: "diamond"}))
+    frame = tracker._entities[7][1]
+    check("展示框物品已提取",
+          frame.extra.get("frame_item", {}).get("id") == "minecraft:diamond")
+    check("展示框旋转已提取", frame.extra.get("frame_rotation") == 2)
+
+
+def test_detection():
+    print("\n== 旧版实体包探测 ==")
+    check("1.8 Spawn Mob 可探测",
+          detect_play_clientbound(_spawn_mob_payload()) == "Spawn Mob")
+    check("1.9+ Spawn Mob 可探测",
+          detect_play_clientbound(_spawn_mob_payload(with_uuid=True)) == "Spawn Mob")
+    check("1.8 Spawn Object 可探测",
+          detect_play_clientbound(_spawn_object_payload()) == "Spawn Object")
+    check("1.9+ Spawn Object 可探测",
+          detect_play_clientbound(
+              _spawn_object_payload(with_uuid=True)) == "Spawn Object")
+
+
+# --------------------------------------------------------------------------
+# 5. metadata -> 现代属性
+# --------------------------------------------------------------------------
+def test_metadata_properties():
+    print("\n== metadata -> 现代 Properties ==")
+    reg = _REGISTRY
+
+    def expect(bid, meta, name, props):
+        got_name, got_props = legacy_block_state(bid, meta)
+        if name is not None:
+            check(f"{bid}:{meta} 名称 {name}", got_name == name, f"got {got_name}")
+        check(f"{bid}:{meta} 属性 {props}", got_props == props, f"got {got_props}")
+
+    expect(53, 0, "oak_stairs", {"facing": "east", "half": "bottom"})
+    expect(53, 3, "oak_stairs", {"facing": "north", "half": "bottom"})
+    expect(53, 4, "oak_stairs", {"facing": "east", "half": "top"})
+    expect(44, 8, "stone_slab", {"type": "top"})
+    expect(44, 0, "stone_slab", {"type": "bottom"})
+    expect(17, 4, "oak_log", {"axis": "x"})
+    expect(17, 8, "oak_log", {"axis": "z"})
+    expect(17, 0, "oak_log", {"axis": "y"})
+    expect(50, 5, "torch", {})
+    expect(50, 1, "wall_torch", {"facing": "east"})
+    expect(50, 4, "wall_torch", {"facing": "north"})
+    expect(27, 2, "rail", {"shape": "ascending_east"})
+    expect(27, 0, "rail", {"shape": "north_south"})
+    expect(93, 6, "repeater", {"facing": "east", "delay": "3"})
+    expect(150, 5, "comparator", {"facing": "east", "mode": "subtract"})
+    expect(78, 7, "snow", {"layers": "8"})
+    expect(92, 3, "cake", {"bites": "3"})
+    expect(60, 7, "farmland", {"moisture": "7"})
+    expect(59, 7, "wheat", {"age": "7"})
+    expect(26, 11, "red_bed",
+           {"facing": "east", "part": "head", "occupied": "false"})
+    expect(33, 11, "piston", {"facing": "south", "extended": "true"})
+    expect(154, 0, "hopper", {"facing": "down"})
+    expect(62, 3, "furnace", {"facing": "south"})
+    expect(54, 4, "chest", {"facing": "west"})
+    expect(107, 6, "oak_fence_gate",
+           {"facing": "north", "open": "true", "in_wall": "false"})
+    expect(64, 0, "oak_door",
+           {"facing": "east", "half": "lower", "open": "false"})
+    expect(64, 9, "oak_door",
+           {"facing": "west", "half": "upper", "hinge": "right"})
+    expect(131, 3, "tripwire_hook",
+           {"facing": "east", "attached": "false", "powered": "false"})
+    expect(127, 6, "cocoa", {"age": "1", "facing": "south"})
+    expect(120, 6, "end_portal_frame", {"eye": "true", "facing": "north"})
+    expect(235, 1, "white_glazed_terracotta", {"facing": "west"})
+    expect(255, 2, "structure_block", {"mode": "corner"})
+
+    print("\n== metadata -> 全局状态 ID ==")
+    sid = legacy_state_id(53, 3, reg)
+    check("楼梯状态 ID 正确",
+          sid == reg.state_id_for("oak_stairs",
+                                  {"facing": "north", "half": "bottom"}))
+    check("火把状态 ID 正确",
+          legacy_state_id(50, 5, reg) == reg.state_id_for_name("torch"))
+    check("墙火把状态 ID 正确",
+          legacy_state_id(50, 1, reg)
+          == reg.state_id_for("wall_torch", {"facing": "east"}))
+    check("未知方块返回 None", legacy_state_id(9999, 0, reg) is None)
+    check("无属性方块沿用原名", legacy_block_state(1, 0) == ("stone", {}))
+
+
+def main():
+    print("=" * 62)
+    print("1.12 兼容补齐回归测试")
+    print("=" * 62)
+    test_item_normalization()
+    test_mid_chunk()
+    test_legacy_block_entity_packet()
+    test_legacy_entities()
+    test_detection()
+    test_metadata_properties()
+
+    print("\n" + "=" * 62)
+    print(f"结果: {PASS} 通过, {FAIL} 失败")
+    print("=" * 62)
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

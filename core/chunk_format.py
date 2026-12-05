@@ -22,6 +22,10 @@ from . import nbt
 from .biome_registry import PLACEHOLDER_BIOME, BiomeRegistry, normalize_biome_name
 from .datatypes import PacketBuffer
 from .legacy_blocks import legacy_state_id
+from .legacy_items import LEGACY_TILE_IDS, normalize_block_entity
+from .logger import setup_logger
+
+logger = setup_logger(__name__)
 
 # --------------------------------------------------------------------------
 # 常量
@@ -976,34 +980,14 @@ def _read_mid_section(buf: PacketBuffer, has_sky: bool, registry: Any) -> ChunkS
 # 1.9 / 1.10 的方块实体 id 未命名空间化（TileEntity.register 的字面量），
 # 1.11+ 线路上已是 minecraft:xxx。写入 DataVersion 2975 的现代世界时
 # 必须规整，否则原版校验（仅允许 [a-z0-9_.-]）会丢弃整个方块实体。
-MID_TILE_IDS: dict[str, str] = {
-    "furnace": "minecraft:furnace",
-    "chest": "minecraft:chest",
-    "enderchest": "minecraft:ender_chest",
-    "sign": "minecraft:sign",
-    "mobspawner": "minecraft:spawner",
-    "music": "minecraft:jukebox",
-    "hopper": "minecraft:hopper",
-    "skull": "minecraft:skull",
-    "banner": "minecraft:banner",
-    "beacon": "minecraft:beacon",
-    "flowerpot": "minecraft:flower_pot",
-    "piston": "minecraft:piston",
-    "cauldron": "minecraft:cauldron",
-    "brewingstand": "minecraft:brewing_stand",
-    "enchanttable": "minecraft:enchanting_table",
-    "endgateway": "minecraft:end_gateway",
-    "control": "minecraft:command_block",
-    "structure": "minecraft:structure_block",
-    "dldetector": "minecraft:daylight_detector",
-    "comparator": "minecraft:comparator",
-    "dispenser": "minecraft:dispenser",
-    "dropper": "minecraft:dropper",
-    "airportal": "minecraft:end_portal",
-}
+# 表定义已移到 core/legacy_items.py（物品归一化也要用），这里保留旧名字。
+# 值为 None 表示「该方块实体在 1.13+ 已被移除」，因此类型是 str | None。
+MID_TILE_IDS: dict[str, str | None] = LEGACY_TILE_IDS
 
 
-def _parse_mid_block_entities(buf: PacketBuffer) -> list[dict[str, Any]]:
+def _parse_mid_block_entities(
+    buf: PacketBuffer, item_names: dict[int, str] | None = None
+) -> list[dict[str, Any]]:
     """解析 1.9 ~ 1.12.2 的包内方块实体（VarInt count + 具名 NBT 复合标签）"""
     count = buf.read_varint()
     if count < 0 or count > 4096:
@@ -1018,18 +1002,22 @@ def _parse_mid_block_entities(buf: PacketBuffer) -> list[dict[str, Any]]:
             x, y, z = int(value["x"]), int(value["y"]), int(value["z"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ChunkFormatError("mid 方块实体缺少坐标") from exc
-        tile_id = value.get("id")
-        if isinstance(tile_id, str) and ":" not in tile_id:
-            normalized = MID_TILE_IDS.get(tile_id.lower())
-            if normalized is not None:
-                value["id"] = nbt.String(normalized)
-        entities.append({"x": x, "y": y, "z": z, "type_id": -1, "nbt": value})
+        normalized = normalize_block_entity(value, item_names)
+        if normalized is None:
+            # 该方块实体在 1.13+ 已被移除（cauldron / flower_pot / noteblock），
+            # 写出任何 id 都会被客户端丢弃，不如干净地不写
+            logger.debug(f"跳过已移除的方块实体 {value.get('id')!r} "
+                         f"@ ({x}, {y}, {z})")
+            continue
+        entities.append({"x": x, "y": y, "z": z, "type_id": -1,
+                         "nbt": normalized})
     return entities
 
 
 def parse_mid_chunk_data_packet(
     payload: bytes,
     registry: Any = None,
+    item_names: dict[int, str] | None = None,
 ) -> ParsedChunk | None:
     """
     解析 1.9 ~ 1.12.2 的 Chunk Data 包。
@@ -1039,6 +1027,8 @@ def parse_mid_chunk_data_packet(
 
     `registry` 为已加载的 `BlockStateRegistry`，用于把
     (block_id, metadata) 映射为现代全局状态 ID；缺失时退化为空气。
+    `item_names` 为 1.12 的物品数字表，用于把方块实体里的物品数字 id
+    转成资源名（缺失时退化为 `minecraft:unknown_<id>`）。
     """
     try:
         buf = PacketBuffer(payload)
@@ -1056,7 +1046,7 @@ def parse_mid_chunk_data_packet(
         data = buf.read(data_len)
         if data_len and not data:
             return None
-        block_entities = _parse_mid_block_entities(buf)
+        block_entities = _parse_mid_block_entities(buf, item_names)
         if not buf.at_end():
             return None
 
@@ -1415,6 +1405,55 @@ def parse_block_entity_data_packet(
             "chunk_x": x >> 4,
             "chunk_z": z >> 4,
             "type_id": type_id,
+            "nbt": value,
+            "nbt_bytes": bytes(buf.data[start:end]),
+        }
+    except Exception:
+        return None
+
+
+def parse_legacy_block_entity_data_packet(
+    payload: bytes,
+    item_names: dict[int, str] | None = None,
+) -> dict[str, Any] | None:
+    """
+    解析 1.8 ~ 1.12.2 的 Block Entity Data（Update Block Entity）包。
+
+    结构：Position(Int64) + Action(UByte) + 可选具名 NBT（首字节 0 表示无）。
+    Action 语义（1=刷怪笼数据、2=命令方块、3=信标、4=头颅、5=刷怪笼旋转…）
+    不单独处理：能拿到 NBT 就按 NBT 合并，拿不到就只更新坐标。
+    """
+    try:
+        buf = PacketBuffer(payload)
+        x, y, z = buf.read_position()
+        action = buf.read_ubyte()
+        if not (1 <= action <= 8):
+            return None
+        start = buf.offset
+        if start >= len(buf.data) or buf.data[start] == nbt.TAG_END:
+            value: Any = None
+            end = min(start + 1, len(buf.data))
+        else:
+            value, end = nbt.parse_named_tag(buf.data, start)
+        buf.offset = end
+        if not buf.at_end():
+            return None
+        if isinstance(value, dict):
+            normalized = normalize_block_entity(value, item_names)
+            if normalized is None:
+                # 1.13+ 已移除的方块实体（cauldron / flower_pot / noteblock）：
+                # 直接忽略这条更新，不写出非法 id
+                logger.debug(f"跳过已移除的方块实体更新 {value.get('id')!r} "
+                             f"@ ({x}, {y}, {z})")
+                return None
+            value = normalized
+        return {
+            "x": x,
+            "y": y,
+            "z": z,
+            "chunk_x": x >> 4,
+            "chunk_z": z >> 4,
+            "type_id": action,
             "nbt": value,
             "nbt_bytes": bytes(buf.data[start:end]),
         }

@@ -31,6 +31,24 @@ _DOWNLOAD_BASE = (
 # 下载进度日志用的资源中文名
 _RESOURCE_NAMES = {"items": "物品", "entities": "实体"}
 
+# 旧版协议（1.8 ~ 1.12.2）的物品/实体数字表只在 PrismarineJS 的对应版本目录里。
+# 注意：PRISMARINE_VERSION_DIRS 把 107~340 映射到 "1.18"（那是给方块名用的），
+# 1.18 的 items.json / entities.json 是字符串 id，对数字 id 无用，
+# 因此 items/entities 必须优先查这张表。
+LEGACY_DATA_DIRS: dict[int, str] = {
+    47: "1.8",
+    107: "1.9",
+    108: "1.9.1",
+    109: "1.9.2",
+    110: "1.9.4",
+    210: "1.10",
+    315: "1.11",
+    316: "1.11.1",
+    335: "1.12",
+    338: "1.12.1",
+    340: "1.12.2",
+}
+
 
 def _shared_data_dir() -> Path:
     return writable_data_dir()
@@ -46,9 +64,13 @@ def _read_dirs() -> list[Path]:
 
 
 def _candidate_dirs(protocol_version: int | None) -> list[str]:
-    known = PRISMARINE_VERSION_DIRS.get(protocol_version or -1)
+    proto = protocol_version if protocol_version is not None else -1
     candidates: list[str] = []
-    if known:
+    legacy = LEGACY_DATA_DIRS.get(proto)
+    if legacy:
+        candidates.append(legacy)
+    known = PRISMARINE_VERSION_DIRS.get(proto)
+    if known and known not in candidates:
         candidates.append(known)
     for ver in sorted(PRISMARINE_VERSION_DIRS.values(), reverse=True):
         if ver not in candidates:

@@ -397,6 +397,58 @@ class BlockStateRegistry:
 
         同时兼容带 / 不带 `minecraft:` 前缀的写法。
         """
+        entry = self._find_entry(name)
+        return entry[0] if entry else None
+
+    def state_id_for(self, name: str,
+                     properties: dict[str, str] | None = None) -> int | None:
+        """
+        按「方块名称 + 属性组合」反查全局状态 ID。
+
+        `properties` 为空时等价于 `state_id_for_name`（最小状态）。
+        属性缺失 / 取值非法时回退到最小状态并记 debug 日志
+        （宁可朝向默认，也不要把方块变成空气）。
+        """
+        entry = self._find_entry(name)
+        if entry is None:
+            return None
+        min_id, _max_id, meta = entry
+        if not properties or not meta:
+            return min_id
+
+        values_list: list[list[str]] = []
+        for prop in meta:
+            values = prop.get("values")
+            if not values:
+                num = int(prop.get("num_values") or 2)
+                if prop.get("type") == "bool":
+                    values = ["true", "false"]
+                else:
+                    values = [str(i) for i in range(num)]
+            values_list.append([str(v) for v in values])
+
+        # 未显式给出的属性沿用默认状态的值（例如 waterlogged=false），
+        # 这样调用方只需传自己关心的属性。
+        default_state = self.name_for(min_id)
+        defaults = default_state.properties if default_state else {}
+
+        offset = 0
+        for index, prop in enumerate(meta):
+            prop_name = str(prop.get("name"))
+            values = values_list[index]
+            value = properties.get(prop_name, defaults.get(prop_name))
+            if value is None:
+                logger.debug(f"属性缺失 {name} {prop_name}，回退默认状态")
+                return min_id
+            value = str(value).lower() if prop.get("type") == "bool" else str(value)
+            if value not in values:
+                logger.debug(f"属性取值非法 {name} {prop_name}={value}，回退默认状态")
+                return min_id
+            offset = offset * len(values) + values.index(value)
+        return min_id + offset
+
+    def _find_entry(self, name: str) -> tuple[int, int, list[dict[str, Any]]] | None:
+        """按名称查 _by_name 条目（兼容带 / 不带 minecraft: 前缀）"""
         if not name:
             return None
         entry = self._by_name.get(name)
@@ -404,7 +456,7 @@ class BlockStateRegistry:
             entry = self._by_name.get("minecraft:" + name)
         if entry is None and name.startswith("minecraft:"):
             entry = self._by_name.get(name[len("minecraft:"):])
-        return entry[0] if entry else None
+        return entry
 
     def is_air(self, state_id: int) -> bool:
         state = self.name_for(state_id)

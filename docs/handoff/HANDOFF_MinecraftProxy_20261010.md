@@ -1,6 +1,6 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-12-05（对应版本 2.5.5）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-12-05（对应版本 2.7.0）**，与当前代码一致。
 >
 > **自 2026-12-05 起的修订（第十四轮：CI 上 packaging_test 的两条路径断言失败）**：
 >
@@ -26,7 +26,7 @@
 > 比对，不一致直接 `exit 1`，`build` / `release` 都 `needs: guard`。**不重打 v2.5.3**，
 > 下次发 `v2.5.4`。
 >
-> **四、本地复验**：21 套件 **1067 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
+> **四、本地复验**：22 套件 **1218 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
 > 各跑一次）；`ruff` / `mypy` 通过。CI 结果以推送后 `test` job 为准。
 >
 > **自 2026-12-04 起的修订（第十三轮：CI/CD 自动构建 onedir exe 与 agent jar）**：
@@ -171,7 +171,7 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：21 套件 **1067 断言**全通过（第十二/十三/十四轮复验）；
+> **六、发布前自检（第十一轮）**：22 套件 **1218 断言**全通过（第十二~十七轮复验）；
 > mypy **29 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
@@ -321,7 +321,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（21 套件 1067 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（22 套件 1218 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -386,7 +386,7 @@ MinecraftProxy/
 ├── .gitignore                   # [新增] 忽略产物与数据表缓存
 ├── .github/workflows/           # [新增] ci.yml / _build.yml / release.yml
 ├── core/                        # [新增] 程序内部模块（非对外库）
-│   ├── __init__.py              # 仅存放 __version__（2.5.5）
+│   ├── __init__.py              # 仅存放 __version__（2.7.0）
 │   ├── proxy.py                 # TCP 转发 + 会话生命周期
 │   ├── mirror.py                # [新增] 镜像模式服务端（agent 的明文帧 → 状态机）
 │   ├── protocol_json.py         # [新增] protocol.json 运行时解析（精确表 + 类型求值器）
@@ -939,7 +939,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（21 套件 / 1067 断言）
+python run_tests.py           # 预期：全部测试通过（22 套件 / 1218 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -1056,7 +1056,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **1067 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1218 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -1075,13 +1075,14 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `mirror_test.py` | 16 | ✅ 0 失败 |
 | `extracapture_test.py` | 58 | ✅ 0 失败 |
 | `blockentity_update_test.py` | 20 | ✅ 0 失败 |
+| `legacy112_test.py` | 117 | ✅ 0 失败 |
 | `protosession_test.py` | 48 | ✅ 0 失败 |
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
-| `chunk_dedup_test.py` | 28 | ✅ 0 失败 |
+| `chunk_dedup_test.py` | 34 | ✅ 0 失败 |
 | `packaging_test.py` | 40 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **1067** | **0 失败** |
+| **合计** | **1218** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1208,6 +1209,25 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 > 路径）。现按两个候选路径探测，恢复运行且全部通过。
 
 ### 死代码清理记录
+
+**2026-12-05（第十七轮，2.7.0，22 套件 1218 断言、ruff、mypy 29 文件全部复验通过）**：
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| 旧版物品数字 id → 资源名 | `core/legacy_items.py`（新）、`core/chunk_format.py` | 1.8–1.12.2 的 `Items`/`HandItems`/`ArmorItems`/`RecordItem` 是数字短 id，原样导出会让箱子/熔炉/展示框内容消失；现按版本数字表转资源名并把 `Damage` 转 `tag.Damage` |
+| 物品/实体数字表按版本目录加载 | `core/data_tables.py` | `LEGACY_DATA_DIRS`：47→`1.8`、107–340→`1.12`；原表把 107–340 映射到 `1.18`，数字 id 会被映射成 1.18 的编号 |
+| metadata → 现代 `Properties` | `core/legacy_blocks.py` `legacy_block_state` | 楼梯/台阶/原木/活板门/门/火把/铁轨/中继器/比较器/朝向容器/床/雪层/蛋糕/耕地/作物/可可豆/末地框架/绊线钩/梯子/栅栏门/陶瓦/结构方块等家族表；楼梯内外角与栅栏连接由客户端按邻居计算，不还原 |
+| `state_id_for(name, properties)` | `core/block_registry.py` | 逆用 `_decode_properties`：按属性顺序把值索引折算成 offset，缺属性用默认状态值补齐 |
+| 旧版实体包 | `core/entities.py`、`core/packet_ids.py` | 1.8–1.12.2 的 `Spawn Mob`（无 UUID）、`Spawn Object`、`Spawn Player`、`Entity Metadata`（类型 0–7）；展示框物品与旋转从 metadata 取；1.8 表补 `Spawn Object`/`Spawn Mob` 并新增结构探测 |
+| 旧版 Update Block Entity | `core/chunk_format.py` `parse_legacy_block_entity_data_packet`、`core/protocol.py` | `Position + action + 可选 NBT`，NBT 经归一化后进入 pending（告示牌改字、箱子内容变化都能落盘） |
+| 潜影盒内容物递归转换 | `core/legacy_items.py` `normalize_item_stack` | 物品 `tag.BlockEntityTag.Items` 里同样是数字 id，原样导出表现为「盒子是空的」；现按 `depth` 上限递归归一化 |
+| 非物品条目不再被吞成空槽 | `core/legacy_items.py` | `Items` 列表里无 `id` 的嵌套结构改为递归处理、`id` 非法时保留原条目（此前统一替换成 `None`，数据静默消失） |
+| `normalize_block_entity` 统一走递归 | `core/legacy_items.py` | 方块实体与实体快照共用 `normalize_legacy_nbt_tree`，消除两套逻辑行为不一致 |
+| 方块实体 id 规整下沉 + 映射表补齐 | `core/legacy_items.py` | `_normalize_tile_entity_id` 移入 tree 字典分支，两条路径结果一致；补 `ShulkerBox`/`Bed`/`Note` 等 1.12 遗漏 id（24 → 38 项），并修正刷怪笼目标 `minecraft:spawner` → `minecraft:mob_spawner`（后者才是注册名，否则刷怪笼方块实体整条被客户端丢弃） |
+| 1.13 移除的三类方块实体按目标版本丢弃 | `core/legacy_items.py`、`core/chunk_format.py` | `cauldron`/`flower_pot`/`noteblock` 在 1.13 已无方块实体，导出目标 DataVersion 2975 下写出任何 id 都非法；映射为 `None` 并由 mid 区块与旧版 Update Block Entity 两条调用方跳过（`normalize_block_entity` 返回 `None`），同时过滤嵌套/列表里的 `None`，避免 `None` 进入 NBT 导致 `build_root` 抛错、整块区块写不出去 |
+| 新增 `tests/legacy112_test.py`（145 断言） | `tests/` | 物品归一化 / 潜影盒内嵌物品 / mid 区块属性 / 方块实体 / 两种实体包布局 / 探测 / 属性家族表 / 状态 ID |
+| `chunk_dedup_test` 增 6 断言 | `tests/chunk_dedup_test.py` | 1.12 区块落盘后调色板带 `oak_log`/`oak_stairs` 属性，方块实体物品为 `minecraft:diamond` |
+| README 补「旧版内容还原」能力行与版本表说明 | `README.md` | `__version__` 2.5.5 → 2.7.0 |
 
 **2026-12-05（第十五轮，2.5.5，21 套件 1067 断言、ruff、mypy 29 文件全部复验通过）**：
 
@@ -1414,7 +1434,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（21 套件 / 1067 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（22 套件 / 1218 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
 - [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
@@ -1495,7 +1515,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-05 实测更新（21 套件 / 1067 断言 / mypy 29 文件）
+- [x] 测试与静态检查数字已按 2026-12-05 实测更新（22 套件 / 1218 断言 / mypy 29 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

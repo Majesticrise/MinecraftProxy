@@ -20,6 +20,7 @@ from __future__ import annotations
 from .chunk_format import (
     parse_block_entity_data_packet,
     parse_chunk_data_packet,
+    parse_legacy_block_entity_data_packet,
     parse_mid_chunk_data_packet,
     parse_update_light_packet,
 )
@@ -111,7 +112,8 @@ VERSION_TABLES: dict[int, dict[str, dict[str, int]]] = {
             "Entity Metadata": 0x1C,
             "Entity Teleport": 0x18,
             "Spawn Player": 0x0C,
-            "Spawn Entity": 0x0E,
+            "Spawn Object": 0x0E,
+            "Spawn Mob": 0x0F,
             "Entity Destroy": 0x13,
             "Block Action": 0x24,
             "Chunk Data": 0x21,
@@ -731,6 +733,8 @@ def detect_play_clientbound(payload: bytes) -> str | None:
         return "Update Light"
     if parse_block_entity_data_packet(payload) is not None:
         return "Block Entity Data"
+    if parse_legacy_block_entity_data_packet(payload) is not None:
+        return "Block Entity Data"
     if parse_mid_chunk_data_packet(payload) is not None:
         return "Chunk Data"
     if _detect_play_join_game(payload):
@@ -741,6 +745,10 @@ def detect_play_clientbound(payload: bytes) -> str | None:
         return "Respawn"
     if _detect_spawn_entity(payload):
         return "Spawn Entity"
+    if _detect_spawn_mob_legacy(payload):
+        return "Spawn Mob"
+    if _detect_spawn_object_legacy(payload):
+        return "Spawn Object"
     if _detect_map_data(payload):
         return "Map"
     if _detect_window_items(payload):
@@ -827,6 +835,116 @@ def _detect_spawn_entity(payload: bytes) -> bool:
         buf.read_short()
         buf.read_short()
         buf.read_short()
+        return buf.at_end()
+    except Exception:
+        return False
+
+
+def _skip_legacy_slot(buf: PacketBuffer) -> None:
+    """跳过 1.8 ~ 1.12.2 的槽位（Short id + Byte count + Short damage + 可选 NBT）"""
+    item_id = buf.read_short()
+    if item_id == -1:
+        return
+    buf.read_byte()
+    buf.read_short()
+    saved = buf.offset
+    try:
+        from . import nbt
+        _value, end = nbt.parse_named_tag(buf.data, buf.offset)
+        buf.offset = end
+    except Exception:
+        buf.offset = saved
+
+
+def _legacy_metadata_ok(buf: PacketBuffer) -> bool:
+    """校验 1.8 ~ 1.12.2 的 Entity Metadata 尾部能干净地走到 0x7F。"""
+    while not buf.at_end():
+        index = buf.read_ubyte()
+        if index == 0x7F:
+            return True
+        mtype = buf.read_ubyte()
+        if mtype == 0:
+            buf.read_byte()
+        elif mtype == 1:
+            buf.read_short()
+        elif mtype == 2:
+            buf.read_int()
+        elif mtype == 3:
+            buf.read_float()
+        elif mtype == 4:
+            buf.read_string(32767)
+        elif mtype == 5:
+            _skip_legacy_slot(buf)
+        elif mtype == 6:
+            buf.read_int()
+            buf.read_int()
+            buf.read_int()
+        elif mtype == 7:
+            buf.read_float()
+            buf.read_float()
+            buf.read_float()
+        else:
+            return False
+    return False
+
+
+def _detect_spawn_mob_legacy(payload: bytes) -> bool:
+    """
+    Spawn Mob（1.8 ~ 1.12.2）: VarInt eid, [UUID(16)], UByte type,
+    3×Int(定点 1/32), 3×UByte(朝向), 3×Short(速度), metadata(以 0x7F 结束)。
+    """
+    return any(_spawn_mob_legacy_ok(payload, with_uuid) for with_uuid in (False, True))
+
+
+def _spawn_mob_legacy_ok(payload: bytes, with_uuid: bool) -> bool:
+    if len(payload) < 20:
+        return False
+    try:
+        buf = PacketBuffer(payload)
+        if buf.read_varint() <= 0:
+            return False
+        if with_uuid:
+            buf.read(16)
+        buf.read_ubyte()
+        for _ in range(3):
+            if abs(buf.read_int()) > 30_000_000 * 32:
+                return False
+        buf.read(3)
+        buf.read_short()
+        buf.read_short()
+        buf.read_short()
+        return _legacy_metadata_ok(buf)
+    except Exception:
+        return False
+
+
+def _detect_spawn_object_legacy(payload: bytes) -> bool:
+    """
+    Spawn Object（1.8 ~ 1.12.2）: VarInt eid, [UUID(16)], UByte type,
+    3×Int(定点 1/32), 2×UByte(朝向), Int data, [3×Short 速度]（无剩余）。
+    """
+    return any(_spawn_object_legacy_ok(payload, with_uuid) for with_uuid in (False, True))
+
+
+def _spawn_object_legacy_ok(payload: bytes, with_uuid: bool) -> bool:
+    if len(payload) < 20:
+        return False
+    try:
+        buf = PacketBuffer(payload)
+        if buf.read_varint() <= 0:
+            return False
+        if with_uuid:
+            buf.read(16)
+        buf.read_ubyte()
+        for _ in range(3):
+            if abs(buf.read_int()) > 30_000_000 * 32:
+                return False
+        buf.read(2)
+        buf.read_int()
+        if buf.remaining == 6:
+            buf.read_short()
+            buf.read_short()
+            buf.read_short()
         return buf.at_end()
     except Exception:
         return False

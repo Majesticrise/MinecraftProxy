@@ -19,6 +19,7 @@
 
 import asyncio
 import os
+import struct
 import sys
 import tempfile
 import zlib
@@ -26,12 +27,21 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.nbt as nbt
+from core.block_registry import BlockStateRegistry
 from core.chunk_extractor import ChunkExtractor
-from core.chunk_format import ChunkSection, ParsedChunk
+from core.chunk_format import (
+    ChunkSection,
+    ParsedChunk,
+    build_chunk_nbt,
+    parse_mid_chunk_data_packet,
+)
+from core.datatypes import write_varint
 from core.protocol import ChunkData, _chunk_completeness
 
 PASS = 0
 FAIL = 0
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def check(label, condition, extra=""):
@@ -308,6 +318,93 @@ async def test_container_patch_cap():
     await ex.shutdown()
 
 
+# --------------------------------------------------------------------------
+# 6. 1.12（mid）区块落盘：metadata 属性与物品数字 id
+# --------------------------------------------------------------------------
+def _pack_spanning(values, bits):
+    long_count = (len(values) * bits + 63) // 64
+    longs = [0] * long_count
+    mask = (1 << bits) - 1
+    for i, value in enumerate(values):
+        start = i * bits
+        lo = start // 64
+        offset = start % 64
+        longs[lo] |= ((value & mask) << offset) & 0xFFFFFFFFFFFFFFFF
+        if offset + bits > 64:
+            longs[lo + 1] |= (value & mask) >> (64 - offset)
+    return longs
+
+
+def _mid_112_payload() -> bytes:
+    """1.12 Chunk Data：空气 / 橡木原木(轴 x) / 楼梯(朝北) + 钻石箱子"""
+    palette = [0, (17 << 4) | 4, (53 << 4) | 3]
+    indices = [0] * 4096
+    indices[0], indices[1] = 1, 2
+    out = bytearray()
+    out += bytes([5])
+    out += write_varint(len(palette))
+    for entry in palette:
+        out += write_varint(entry)
+    longs = _pack_spanning(indices, 5)
+    out += write_varint(len(longs))
+    for value in longs:
+        out += struct.pack(">Q", value)
+    out += bytes([0x11]) * 2048 + bytes([0xFF]) * 2048
+    out += bytes([1]) * 256                      # Biomes
+    data = bytes(out)
+
+    payload = bytearray()
+    payload += struct.pack(">i", 0) + struct.pack(">i", 0)
+    payload += bytes([1])
+    payload += write_varint(0x0001)
+    payload += write_varint(len(data)) + data
+    payload += write_varint(1)                   # 一个方块实体
+    payload += nbt.build_root({
+        "id": nbt.String("Chest"),
+        "x": nbt.Int(0), "y": nbt.Int(64), "z": nbt.Int(0),
+        "Items": nbt.List(nbt.TAG_COMPOUND, [nbt.compound({
+            "id": nbt.Short(264), "Count": nbt.Byte(1), "Damage": nbt.Short(0),
+        })]),
+    }, "")
+    return bytes(payload)
+
+
+async def test_legacy_112_roundtrip():
+    print("\n== 6. 1.12 区块落盘（属性 + 物品）==")
+    registry = BlockStateRegistry.from_file(
+        os.path.join(_ROOT, "core", "data", "blocks_760.json"))
+    parsed = parse_mid_chunk_data_packet(
+        _mid_112_payload(), registry=registry, item_names={264: "diamond"})
+    check("1.12 区块解析成功", parsed is not None)
+    if parsed is None:
+        return
+
+    root_dir = tempfile.mkdtemp(prefix="mid_")
+    ex = ChunkExtractor(root_dir)
+    raw = build_chunk_nbt(parsed, registry=registry, data_version=2975)
+    await ex.save_chunk(ChunkData(0, 0, zlib.compress(raw, 6), completeness=4000))
+    r = _read(root_dir, 0, 0)
+    check("落盘区块可读回", r is not None)
+    if r is None:
+        await ex.shutdown()
+        return
+
+    palette = r["sections"][0]["block_states"]["palette"]
+    names = [str(p.get("Name")) for p in palette]
+    check("原木进入调色板", "minecraft:oak_log" in names, f"{names}")
+    stairs = [p for p in palette if p.get("Name") == "minecraft:oak_stairs"]
+    check("楼梯朝向属性已写入",
+          bool(stairs) and stairs[0].get("Properties", {}).get("facing") == "north",
+          f"{stairs}")
+
+    be = r["block_entities"][0]
+    check("方块实体 id 已命名空间化", be["id"] == "minecraft:chest",
+          f"{be.get('id')}")
+    check("物品已转资源名", be["Items"][0]["id"] == "minecraft:diamond",
+          f"{be['Items'][0].get('id')}")
+    await ex.shutdown()
+
+
 def main():
     print("=" * 72)
     print("  区块去重「完成度」回归测试")
@@ -317,6 +414,7 @@ def main():
     asyncio.run(test_memory_cap())
     asyncio.run(test_container_survives_overwrite())
     asyncio.run(test_container_patch_cap())
+    asyncio.run(test_legacy_112_roundtrip())
     print("\n" + "=" * 72)
     print(f"  结果: {PASS} 通过, {FAIL} 失败")
     print("=" * 72)
