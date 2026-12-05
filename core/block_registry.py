@@ -261,7 +261,7 @@ class BlockStateRegistry:
             states_meta = block.get("states") or []
             registry._ranges.append((min_id, max_id, name, states_meta))
             default_state = block.get("defaultState")
-            if isinstance(default_state, int):
+            if isinstance(default_state, int) and not isinstance(default_state, bool):
                 registry._pending_defaults[name] = default_state
         if not registry._ranges:
             raise BlockRegistryError("PrismarineJS 数据中未找到任何方块")
@@ -449,13 +449,14 @@ class BlockStateRegistry:
             prop_name = str(prop.get("name"))
             values = values_list[index]
             value = properties.get(prop_name, defaults.get(prop_name))
-            if value is None or str(value) not in values:
+            if value is not None:
+                value = str(value).lower() if prop.get("type") == "bool" else str(value)
+            if value is None or value not in values:
                 fallback = defaults.get(prop_name, values[0])
                 logger.debug(
                     f"属性缺失/非法 {name} {prop_name}={value}，回退默认值 {fallback}"
                 )
-                value = fallback if str(fallback) in values else values[0]
-            value = str(value).lower() if prop.get("type") == "bool" else str(value)
+                value = fallback if fallback in values else values[0]
             offset = offset * len(values) + values.index(value)
         return min(min_id + offset, max_id)
 
@@ -515,7 +516,10 @@ class BlockStateRegistry:
             count = len(values) if values else int(prop.get("num_values") or 2)
             if count <= 0:
                 continue
-            index = 1 if prop.get("type") == "bool" and count == 2 else 0
+            if prop.get("type") == "bool" and count == 2:
+                index = values.index("false") if values and "false" in values else 1
+            else:
+                index = 0
             offset = offset * count + index
         return offset
 

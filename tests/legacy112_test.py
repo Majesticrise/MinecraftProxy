@@ -768,6 +768,11 @@ def test_default_state_api():
     check("箱子 facing=south", cp.get("facing") == "south", f"{cp}")
     check("箱子 waterlogged=false", cp.get("waterlogged") == "false", f"{cp}")
 
+    # bool 默认值按 "false" 查下标，不依赖 values 的顺序
+    check("bool 默认值不依赖顺序",
+          reg._all_default_offset(
+              [{"name": "flag", "type": "bool", "values": ["false", "true"]}]) == 0)
+
 
 def test_facing_tables():
     """朝向表必须与 1.12 官方 metadata 语义一致。
