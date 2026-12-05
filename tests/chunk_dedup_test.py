@@ -27,7 +27,7 @@ import zlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.nbt as nbt
-from core.block_registry import BlockStateRegistry
+from core.block_registry import BlockStateRegistry, find_block_data
 from core.chunk_extractor import ChunkExtractor
 from core.chunk_format import (
     ChunkSection,
@@ -371,8 +371,13 @@ def _mid_112_payload() -> bytes:
 
 async def test_legacy_112_roundtrip():
     print("\n== 6. 1.12 区块落盘（属性 + 物品）==")
-    registry = BlockStateRegistry.from_file(
-        os.path.join(_ROOT, "core", "data", "blocks_760.json"))
+    # blocks_760.json 是自动下载的大表，不入库；CI 全新 checkout 里没有，
+    # 这里按项目既有约定先查本地、再尝试下载，仍不可用就跳过（不影响其它用例）。
+    path = find_block_data(760, os.path.join(_ROOT, "core", "data"))
+    if path is None or path.stem != "blocks_760":
+        print("  [SKIP] 缺少 blocks_760.json（本地没有且无法下载），跳过本组")
+        return
+    registry = BlockStateRegistry.from_file(path)
     parsed = parse_mid_chunk_data_packet(
         _mid_112_payload(), registry=registry, item_names={264: "diamond"})
     check("1.12 区块解析成功", parsed is not None)

@@ -59,8 +59,8 @@ LEGACY_BLOCK_NAMES: dict[int, str] = {
     24: "sandstone",
     25: "note_block",
     26: "red_bed",
-    27: "rail",
-    28: "powered_rail",
+    27: "powered_rail",
+    28: "detector_rail",
     29: "sticky_piston",
     30: "cobweb",
     31: "dead_bush",
@@ -98,7 +98,7 @@ LEGACY_BLOCK_NAMES: dict[int, str] = {
     63: "oak_sign",
     64: "oak_door",
     65: "ladder",
-    66: "detector_rail",
+    66: "rail",
     67: "cobblestone_stairs",
     68: "oak_wall_sign",
     69: "lever",
@@ -324,8 +324,8 @@ LEGACY_VARIANTS: dict[int, dict[int, str]] = {
     # 石台阶（上半 / 双台阶同样按名称处理，朝向属性忽略）
     43: {0: "stone_slab", 1: "sandstone_slab", 2: "oak_slab", 3: "cobblestone_slab",
          4: "brick_slab", 5: "stone_brick_slab", 6: "nether_brick_slab",
-         7: "quartz_slab", 8: "smooth_stone_slab", 9: "smooth_sandstone_slab",
-         15: "smooth_quartz_slab"},
+         7: "quartz_slab", 8: "smooth_stone", 9: "smooth_sandstone",
+         15: "smooth_quartz"},
     44: {0: "stone_slab", 1: "sandstone_slab", 2: "oak_slab", 3: "cobblestone_slab",
          4: "brick_slab", 5: "stone_brick_slab", 6: "nether_brick_slab",
          7: "quartz_slab", 8: "stone_slab", 9: "sandstone_slab", 10: "oak_slab",
@@ -336,7 +336,7 @@ LEGACY_VARIANTS: dict[int, dict[int, str]] = {
     126: {**{i: f"{w}_slab" for i, w in enumerate(_WOODS)},
           **{8 + i: f"{w}_slab" for i, w in enumerate(_WOODS)}},
     # 红砂岩台阶
-    181: {0: "red_sandstone_slab", 8: "smooth_red_sandstone_slab"},
+    181: {0: "red_sandstone_slab", 8: "smooth_red_sandstone", 9: "smooth_red_sandstone"},
     182: {0: "red_sandstone_slab", 8: "red_sandstone_slab"},
     # 染色玻璃
     95: _dyed("stained_glass"),
@@ -410,7 +410,6 @@ def legacy_block_name(block_id: int, metadata: int = 0) -> str | None:
 # 1.12 的 metadata 只有 4 位，语义按「1.12 终版」实现；纯连接状态
 # （栅栏、玻璃板、铁栏杆、楼梯的内外角）在旧版由客户端按邻居计算，
 # metadata 里没有，导出后由游戏重新计算，这里不猜。
-_FACING_4 = ("north", "south", "west", "east")
 _HORIZONTAL_6 = ("down", "up", "north", "south", "west", "east")
 
 # 楼梯：0x1-0x2 朝向（0=east,1=west,2=south,3=north），0x4 上半
@@ -425,8 +424,13 @@ def _stairs_props(meta: int) -> dict[str, str]:
     }
 
 
-def _slab_props(meta: int) -> dict[str, str]:
+def _single_slab_props(meta: int) -> dict[str, str]:
     return {"type": "top" if meta & 8 else "bottom"}
+
+
+def _double_slab_props(meta: int) -> dict[str, str]:
+    # 1.12 的双台阶（43/125/181/204）没有上下半，0x8 只表示六面同纹理
+    return {"type": "double"}
 
 
 def _log_props(meta: int) -> dict[str, str]:
@@ -435,25 +439,30 @@ def _log_props(meta: int) -> dict[str, str]:
 
 
 def _trapdoor_props(meta: int) -> dict[str, str]:
+    # 0x1-0x2 朝向（0=north, 1=south, 2=west, 3=east），0x4 开，0x8 上半
+    # 数据源：PrismarineJS pc/1.12/blocks.json 的 trapdoor / iron_trapdoor
+    # variations —— meta=0 "facing north", 1 "south", 2 "west", 3 "east"。
     return {
-        "facing": _FACING_4[meta & 3],
+        "facing": ("north", "south", "west", "east")[meta & 3],
         "half": "top" if meta & 8 else "bottom",
         "open": "true" if meta & 4 else "false",
     }
 
 
 def _door_props(meta: int) -> dict[str, str]:
-    # 下半：0x1-0x2 朝向（0=east,1=south,2=west,3=north），0x4 开，0x8 上半
-    # 上半：0x1 铰链（1=右），0x2 充能，0x4-0x8 朝向
-    facing = ("east", "south", "west", "north")
+    # 下半：0x1-0x2 朝向（0=east,1=south,2=west,3=north），0x4 开
+    # 上半：0x1 铰链（1=right，0=left），0x2 充能；1.12 上半不存朝向，
+    # 由区块级后处理从下半补齐（chunk_format._fix_door_upper_facing）
+    # 数据源：1.13 flattening 映射 —— 64:8 hinge=left、64:9 hinge=right、
+    # 64:10 hinge=left,powered=true（WorldEdit / MineRender / SciCraft 一致）
     if meta & 8:
         return {
-            "facing": facing[(meta >> 2) & 3],
             "half": "upper",
             "hinge": "right" if meta & 1 else "left",
+            "powered": "true" if meta & 2 else "false",
         }
     return {
-        "facing": facing[meta & 3],
+        "facing": ("east", "south", "west", "north")[meta & 3],
         "half": "lower",
         "open": "true" if meta & 4 else "false",
     }
@@ -483,20 +492,34 @@ _RAIL_SHAPES = ("north_south", "east_west", "ascending_east", "ascending_west",
 
 
 def _rail_props(meta: int) -> dict[str, str]:
+    # 普通铁轨有 0-9 全部形状
     return {"shape": _RAIL_SHAPES[meta % len(_RAIL_SHAPES)]}
 
 
+def _powered_rail_props(meta: int) -> dict[str, str]:
+    # 动力/探测/激活铁轨只有 0-5 形状，0x8 表示充能
+    shape = _RAIL_SHAPES[meta & 7] if (meta & 7) < 6 else "north_south"
+    return {"shape": shape, "powered": "true" if meta & 8 else "false"}
+
+
 def _repeater_props(meta: int) -> dict[str, str]:
+    # 低 2 位朝向（0=south, 1=west, 2=north, 3=east），高 2 位延迟-1
+    # 数据源：PrismarineJS pc/1.12/blocks.json 的 unpowered_repeater
+    # variations —— meta=0 "facing south", 1 "west", 2 "north", 3 "east"。
     return {
-        "facing": ("north", "east", "south", "west")[(meta >> 2) & 3],
-        "delay": str((meta & 3) + 1),
+        "facing": ("south", "west", "north", "east")[meta & 3],
+        "delay": str(((meta >> 2) & 3) + 1),
     }
 
 
 def _comparator_props(meta: int) -> dict[str, str]:
+    # 低 2 位朝向（0=south, 1=west, 2=north, 3=east），0x4 减法模式，0x8 充能
+    # 数据源：PrismarineJS pc/1.12/blocks.json 的 unpowered_comparator
+    # variations —— meta=0 "Facing south", 1 "west", 2 "north", 3 "east"。
     return {
-        "facing": ("north", "east", "south", "west")[meta & 3],
+        "facing": ("south", "west", "north", "east")[meta & 3],
         "mode": "subtract" if meta & 4 else "compare",
+        "powered": "true" if meta & 8 else "false",
     }
 
 
@@ -560,11 +583,51 @@ def _ladder_props(meta: int) -> dict[str, str]:
 
 
 def _fence_gate_props(meta: int) -> dict[str, str]:
+    # 0x8（in_wall）在 1.12 的 metadata 里没有定义，由客户端按邻居推导
     return {
         "facing": ("south", "west", "north", "east")[meta & 3],
         "open": "true" if meta & 4 else "false",
-        "in_wall": "true" if meta & 8 else "false",
     }
+
+
+def _button_props(meta: int) -> dict[str, str]:
+    # 0=down,1=east,2=west,3=south,4=north,5=up；0x8 按下
+    face, facing = _attach_face(meta & 7)
+    return {"face": face, "facing": facing,
+            "powered": "true" if meta & 8 else "false"}
+
+
+def _lever_props(meta: int) -> dict[str, str]:
+    face, facing = _attach_face(meta & 7)
+    return {"face": face, "facing": facing,
+            "powered": "true" if meta & 8 else "false"}
+
+
+def _attach_face(value: int) -> tuple[str, str]:
+    """按钮/拉杆的朝向位 -> 现代 face/facing。"""
+    if value == 0:
+        return "ceiling", "north"
+    if value == 5:
+        return "floor", "north"
+    return "wall", {1: "east", 2: "west", 3: "south", 4: "north"}.get(
+        value, "north")
+
+
+def _sign_props(meta: int) -> dict[str, str]:
+    return {"rotation": str(meta & 15)}
+
+
+def _wall_sign_props(meta: int) -> dict[str, str]:
+    facing = {2: "north", 3: "south", 4: "west", 5: "east"}.get(meta & 7)
+    return {"facing": facing} if facing else {}
+
+
+def _jukebox_props(meta: int) -> dict[str, str]:
+    return {"has_record": "true" if meta & 1 else "false"}
+
+
+def _daylight_props(meta: int) -> dict[str, str]:
+    return {"power": str(meta & 15)}
 
 
 def _glazed_props(meta: int) -> dict[str, str]:
@@ -577,7 +640,9 @@ def _pumpkin_props(meta: int) -> dict[str, str]:
 
 def _hopper_props(meta: int) -> dict[str, str]:
     facing = {0: "down", 2: "north", 3: "south", 4: "west", 5: "east"}.get(meta & 7)
-    return {"facing": facing} if facing else {}
+    if facing is None:
+        return {}
+    return {"facing": facing, "enabled": "false" if meta & 8 else "true"}
 
 
 def _furnace_props(meta: int) -> dict[str, str]:
@@ -594,6 +659,15 @@ def _structure_props(meta: int) -> dict[str, str]:
     return {"mode": ("save", "load", "corner", "data")[meta & 3]}
 
 
+# 无缝（0x8）双台阶在 1.13 被拆成整块：smooth_* 没有 type 属性
+_SEAMLESS_SLAB_BLOCKS = frozenset({
+    "smooth_stone",
+    "smooth_sandstone",
+    "smooth_quartz",
+    "smooth_red_sandstone",
+})
+
+
 # block_id -> (名称覆盖, 属性生成器)
 _LEGACY_STATE_RULES: dict[int, tuple[str | None, object]] = {
     17: (None, _log_props),          # 橡木/云杉/白桦/丛林木
@@ -601,16 +675,22 @@ _LEGACY_STATE_RULES: dict[int, tuple[str | None, object]] = {
     50: (None, _torch_rule),         # 火把
     75: (None, _torch_rule),         # 红石火把（站立）
     76: ("redstone_wall_torch", _redstone_torch_rule),  # 红石火把（墙）
-    63: ("oak_sign", lambda meta: {}),
-    68: ("oak_wall_sign", lambda meta: {}),
-    27: (None, _rail_props),         # 铁轨
-    28: (None, _rail_props),         # 探测铁轨
-    66: (None, _rail_props),         # 充能铁轨
-    157: (None, _rail_props),        # 激活铁轨
+    63: ("oak_sign", _sign_props),            # 站立告示牌
+    68: ("oak_wall_sign", _wall_sign_props),  # 墙告示牌
+    27: (None, _powered_rail_props),  # 充能铁轨
+    28: (None, _powered_rail_props),  # 探测铁轨
+    66: (None, _rail_props),          # 铁轨
+    157: (None, _powered_rail_props),  # 激活铁轨
     93: (None, _repeater_props),     # 红石中继器（未充能）
     94: (None, _repeater_props),     # 红石中继器（充能）
     149: (None, _comparator_props),  # 红石比较器（比较）
     150: (None, _comparator_props),  # 红石比较器（减法）
+    77: (None, _button_props),       # 石按钮
+    143: (None, _button_props),      # 木按钮
+    69: (None, _lever_props),        # 拉杆
+    84: (None, _jukebox_props),      # 唱片机
+    151: (None, _daylight_props),    # 阳光探测器
+    178: (None, _daylight_props),    # 阳光探测器（反向）
     54: (None, _furnace_props),      # 箱子
     23: (None, _facing_meta_props),  # 发射器
     158: (None, _facing_meta_props),  # 投掷器
@@ -652,8 +732,10 @@ _LEGACY_STATE_RULES: dict[int, tuple[str | None, object]] = {
     255: (None, _structure_props),   # 结构方块
 }
 
-for _slab_id in (43, 44, 125, 126, 181, 182, 204, 205):
-    _LEGACY_STATE_RULES.setdefault(_slab_id, (None, _slab_props))
+for _double_slab_id in (43, 125, 181, 204):
+    _LEGACY_STATE_RULES.setdefault(_double_slab_id, (None, _double_slab_props))
+for _single_slab_id in (44, 126, 182, 205):
+    _LEGACY_STATE_RULES.setdefault(_single_slab_id, (None, _single_slab_props))
 for _stair_id in _STAIR_IDS:
     _LEGACY_STATE_RULES.setdefault(_stair_id, (None, _stairs_props))
 for _glazed_id in range(235, 251):
@@ -685,7 +767,11 @@ def legacy_block_state(
         return base, {}
     if not isinstance(props, dict):
         return base, {}
-    return override or base, props
+    name = override or base
+    if name in _SEAMLESS_SLAB_BLOCKS:
+        # 无缝双台阶对应整块方块（如 43:8 → smooth_stone），无 type 属性
+        return name, {}
+    return name, props
 
 
 def legacy_state_id(block_id: int, metadata: int, registry) -> int | None:

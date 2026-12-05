@@ -13,7 +13,8 @@
   3. 1.12 的 Update Block Entity 是 Position + action + NBT，此前只认 1.16+；
   4. 方块 metadata 里的朝向/开关等语义没有还原成现代 Properties。
 
-本测试覆盖上述四项（不联网：方块注册表用仓库内的 blocks_760.json）。
+本测试覆盖上述四项。方块注册表优先用本地 `core/data/blocks_760.json`，
+缺失时尝试下载（CI 场景）；两者都不可用则跳过依赖注册表的用例。
 """
 
 import os
@@ -23,7 +24,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.nbt as nbt
-from core.block_registry import BlockStateRegistry
+from core.block_registry import BlockStateRegistry, find_block_data
 from core.chunk_format import (
     _parse_mid_block_entities,
     parse_legacy_block_entity_data_packet,
@@ -31,7 +32,20 @@ from core.chunk_format import (
 )
 from core.datatypes import PacketBuffer, write_varint
 from core.entities import EntityTracker
-from core.legacy_blocks import legacy_block_state, legacy_state_id
+from core.legacy_blocks import (
+    _RAIL_SHAPES,
+    LEGACY_BLOCK_NAMES,
+    _comparator_props,
+    _door_props,
+    _fence_gate_props,
+    _ladder_props,
+    _powered_rail_props,
+    _rail_props,
+    _repeater_props,
+    _trapdoor_props,
+    legacy_block_state,
+    legacy_state_id,
+)
 from core.legacy_items import (
     LEGACY_TILE_IDS,
     normalize_block_entity,
@@ -46,8 +60,20 @@ PASS = 0
 FAIL = 0
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_REGISTRY = BlockStateRegistry.from_file(
-    os.path.join(_ROOT, "core", "data", "blocks_760.json"))
+
+
+def _load_registry():
+    """取 1.20.2 方块注册表；blocks_760.json 不入库，缺失时按需下载。"""
+    path = find_block_data(760, os.path.join(_ROOT, "core", "data"))
+    if path is None or path.stem != "blocks_760":
+        return None
+    try:
+        return BlockStateRegistry.from_file(path)
+    except Exception:  # noqa: BLE001 - 数据文件损坏时按不可用处理
+        return None
+
+
+_REGISTRY = _load_registry()
 
 
 def check(label, condition, extra=""):
@@ -317,8 +343,65 @@ def build_mid_chunk(cx, cz, palette, indices, block_entities=()):
     return bytes(payload)
 
 
+def build_mid_chunk_sections(cx, cz, sections):
+    """sections: [(section_index, palette, indices), ...]"""
+    data = bytearray()
+    bit_map = 0
+    for section_index, palette, indices in sections:
+        data += build_mid_section(indices, palette, bpe=5)
+        bit_map |= 1 << section_index
+    payload = bytearray()
+    payload += struct.pack(">i", cx) + struct.pack(">i", cz)
+    payload += bytes([1])
+    payload += write_varint(bit_map)
+    payload += write_varint(len(data))
+    payload += data
+    payload += write_varint(0)
+    return bytes(payload)
+
+
+def test_door_upper_facing():
+    print("\n== 门上下半朝向（同 section / 跨 section）==")
+    if _REGISTRY is None:
+        print("  [SKIP] 缺少 blocks_760.json（本地没有且无法下载），跳过本组")
+        return
+    lower = (64 << 4) | 1        # 橡木门下半，朝南
+    upper = (64 << 4) | 8        # 橡木门上半（1.12 不含朝向）
+    sec4_palette = [0, lower, upper]
+    sec4_indices = [0] * 4096
+    sec4_indices[0] = 1          # (0,64,0) 下半
+    sec4_indices[256] = 2        # (0,65,0) 上半：同 section
+    sec4_indices[3840] = 1       # (0,79,0) 下半：section 顶层
+    sec5_palette = [0, upper]
+    sec5_indices = [0] * 4096
+    sec5_indices[0] = 1          # (0,80,0) 上半：下一 section 底层
+    chunk = parse_mid_chunk_data_packet(
+        build_mid_chunk_sections(0, 0, [(4, sec4_palette, sec4_indices),
+                                        (5, sec5_palette, sec5_indices)]),
+        registry=_REGISTRY)
+    check("多 section 区块解析成功", chunk is not None)
+    if chunk is None:
+        return
+    up = _REGISTRY.state_id_for("oak_door", {
+        "facing": "south", "half": "upper", "hinge": "left",
+        "powered": "false"})
+    low = _REGISTRY.state_id_for("oak_door", {
+        "facing": "south", "half": "lower", "hinge": "left",
+        "powered": "false", "open": "false"})
+    sec4 = chunk.sections[4]
+    sec5 = chunk.sections[5]
+    pal4 = sec4.block_palette if sec4.block_palette is not None else [sec4.block_single]
+    pal5 = sec5.block_palette if sec5.block_palette is not None else [sec5.block_single]
+    check("同 section：上半朝向取自下半", up in pal4)
+    check("同 section：下半铰链/充能取自上半", low in pal4)
+    check("跨 section：上半朝向取自下方半块", up in pal5)
+
+
 def test_mid_chunk():
     print("\n== 1.12 区块：物品与 metadata ==")
+    if _REGISTRY is None:
+        print("  [SKIP] 缺少 blocks_760.json（本地没有且无法下载），跳过本组")
+        return
     palette = [0, (17 << 4) | 4, (53 << 4) | 3]   # 空气 / 橡木原木(轴 x) / 楼梯(朝北)
     indices = [0] * 4096
     indices[0] = 1
@@ -499,10 +582,14 @@ def test_metadata_properties():
     expect(50, 5, "torch", {})
     expect(50, 1, "wall_torch", {"facing": "east"})
     expect(50, 4, "wall_torch", {"facing": "north"})
-    expect(27, 2, "rail", {"shape": "ascending_east"})
-    expect(27, 0, "rail", {"shape": "north_south"})
-    expect(93, 6, "repeater", {"facing": "east", "delay": "3"})
-    expect(150, 5, "comparator", {"facing": "east", "mode": "subtract"})
+    expect(27, 2, "powered_rail",
+           {"shape": "ascending_east", "powered": "false"})
+    expect(27, 0, "powered_rail", {"shape": "north_south", "powered": "false"})
+    # 中继器：低 2 位朝向（0=south,1=west,2=north,3=east），高 2 位延迟-1
+    expect(93, 6, "repeater", {"facing": "north", "delay": "2"})
+    # 比较器：低 2 位朝向（0=south,1=west,2=north,3=east）
+    expect(150, 5, "comparator",
+           {"facing": "west", "mode": "subtract", "powered": "false"})
     expect(78, 7, "snow", {"layers": "8"})
     expect(92, 3, "cake", {"bites": "3"})
     expect(60, 7, "farmland", {"moisture": "7"})
@@ -510,15 +597,14 @@ def test_metadata_properties():
     expect(26, 11, "red_bed",
            {"facing": "east", "part": "head", "occupied": "false"})
     expect(33, 11, "piston", {"facing": "south", "extended": "true"})
-    expect(154, 0, "hopper", {"facing": "down"})
+    expect(154, 0, "hopper", {"facing": "down", "enabled": "true"})
     expect(62, 3, "furnace", {"facing": "south"})
     expect(54, 4, "chest", {"facing": "west"})
-    expect(107, 6, "oak_fence_gate",
-           {"facing": "north", "open": "true", "in_wall": "false"})
+    expect(107, 6, "oak_fence_gate", {"facing": "north", "open": "true"})
     expect(64, 0, "oak_door",
            {"facing": "east", "half": "lower", "open": "false"})
     expect(64, 9, "oak_door",
-           {"facing": "west", "half": "upper", "hinge": "right"})
+           {"half": "upper", "hinge": "right", "powered": "false"})
     expect(131, 3, "tripwire_hook",
            {"facing": "east", "attached": "false", "powered": "false"})
     expect(127, 6, "cocoa", {"age": "1", "facing": "south"})
@@ -526,7 +612,43 @@ def test_metadata_properties():
     expect(235, 1, "white_glazed_terracotta", {"facing": "west"})
     expect(255, 2, "structure_block", {"mode": "corner"})
 
+    # 双台阶：0x8 只表示六面同纹理，不存在上下半
+    expect(43, 0, "stone_slab", {"type": "double"})
+    expect(125, 8, "oak_slab", {"type": "double"})
+    expect(204, 8, "purpur_slab", {"type": "double"})
+    # 无缝双台阶在 1.13 拆成整块（没有 type 属性）
+    expect(43, 8, "smooth_stone", {})
+    expect(43, 9, "smooth_sandstone", {})
+    expect(43, 15, "smooth_quartz", {})
+    expect(181, 8, "smooth_red_sandstone", {})
+    # 单台阶（182/205）的 0x8 才是上半
+    expect(182, 8, "red_sandstone_slab", {"type": "top"})
+    expect(205, 8, "purpur_slab", {"type": "top"})
+    # 动力/探测铁轨只有 0-5 形状，0x8 是充能
+    expect(28, 9, "detector_rail", {"shape": "east_west", "powered": "true"})
+    expect(66, 2, "rail", {"shape": "ascending_east"})
+    # 按钮 / 拉杆：0-5 为朝向，0x8 为按下
+    expect(77, 5, "stone_button",
+           {"face": "floor", "facing": "north", "powered": "false"})
+    expect(77, 13, "stone_button",
+           {"face": "floor", "facing": "north", "powered": "true"})
+    expect(69, 9, "lever",
+           {"face": "wall", "facing": "east", "powered": "true"})
+    # 告示牌 / 唱片机 / 阳光探测器
+    expect(63, 7, "oak_sign", {"rotation": "7"})
+    expect(68, 3, "oak_wall_sign", {"facing": "south"})
+    expect(84, 1, "jukebox", {"has_record": "true"})
+    expect(151, 5, "daylight_detector", {"power": "5"})
+    # 活板门朝向表（0=north,1=south,2=west,3=east）
+    expect(96, 3, "oak_trapdoor",
+           {"facing": "east", "half": "bottom", "open": "false"})
+    # meta=10 = 高 2 位延迟 2（delay 3）+ 低 2 位朝向 2（north）
+    expect(93, 10, "repeater", {"facing": "north", "delay": "3"})
+
     print("\n== metadata -> 全局状态 ID ==")
+    if reg is None:
+        print("  [SKIP] 缺少 blocks_760.json（本地没有且无法下载），跳过本组")
+        return
     sid = legacy_state_id(53, 3, reg)
     check("楼梯状态 ID 正确",
           sid == reg.state_id_for("oak_stairs",
@@ -540,16 +662,75 @@ def test_metadata_properties():
     check("无属性方块沿用原名", legacy_block_state(1, 0) == ("stone", {}))
 
 
+def test_facing_tables():
+    """朝向表必须与 1.12 官方 metadata 语义一致。
+
+    数据源：PrismarineJS pc/1.12/blocks.json 的 variations.description。
+    这里把「metadata 低 2 位 -> facing」的映射逐项固化，防止再写错
+    （曾把中继器/比较器/活板门的朝向表写反）。
+    """
+    print("\n== 朝向表（对照 1.12 官方）==")
+
+    tables = [
+        # (函数, 名字, 期望 [meta0, meta1, meta2, meta3])
+        (_repeater_props, "repeater",
+         ["south", "west", "north", "east"]),
+        (_comparator_props, "comparator",
+         ["south", "west", "north", "east"]),
+        (_trapdoor_props, "trapdoor",
+         ["north", "south", "west", "east"]),
+        (_door_props, "door(lower)",
+         ["east", "south", "west", "north"]),
+        (_fence_gate_props, "fence_gate",
+         ["south", "west", "north", "east"]),
+    ]
+    for fn, name, expected in tables:
+        for meta, want in enumerate(expected):
+            got = fn(meta).get("facing")
+            check(f"{name} meta={meta} -> {want}", got == want, f"got {got}")
+
+    # 梯子：meta 2..5 有定义
+    for meta, want in ((2, "north"), (3, "south"), (4, "west"), (5, "east")):
+        got = _ladder_props(meta).get("facing")
+        check(f"ladder meta={meta} -> {want}", got == want, f"got {got}")
+
+    # 中继器延迟在高 2 位
+    check("repeater meta=0 delay 1", _repeater_props(0)["delay"] == "1")
+    check("repeater meta=4 delay 2", _repeater_props(4)["delay"] == "2")
+    check("repeater meta=8 delay 3", _repeater_props(8)["delay"] == "3")
+    check("repeater meta=12 delay 4", _repeater_props(12)["delay"] == "4")
+
+    # 铁轨 ID：27=动力(金)轨 / 28=探测轨 / 66=普通轨
+    check("id 27 是动力轨",
+          LEGACY_BLOCK_NAMES.get(27) == "powered_rail",
+          f"{LEGACY_BLOCK_NAMES.get(27)}")
+    check("id 28 是探测轨",
+          LEGACY_BLOCK_NAMES.get(28) == "detector_rail",
+          f"{LEGACY_BLOCK_NAMES.get(28)}")
+    check("id 66 是普通轨",
+          LEGACY_BLOCK_NAMES.get(66) == "rail",
+          f"{LEGACY_BLOCK_NAMES.get(66)}")
+    # 普通轨有 10 种形状，动力轨只有 6 种 + 充能位
+    check("普通轨 meta=9 是有效形状",
+          _rail_props(9)["shape"] in _RAIL_SHAPES,
+          f"{_rail_props(9)}")
+    check("动力轨 meta=8 表示充能",
+          _powered_rail_props(8).get("powered") == "true",
+          f"{_powered_rail_props(8)}")
+
+
 def main():
     print("=" * 62)
     print("1.12 兼容补齐回归测试")
     print("=" * 62)
     test_item_normalization()
     test_mid_chunk()
+    test_door_upper_facing()
     test_legacy_block_entity_packet()
     test_legacy_entities()
     test_detection()
     test_metadata_properties()
+    test_facing_tables()
 
     print("\n" + "=" * 62)
     print(f"结果: {PASS} 通过, {FAIL} 失败")

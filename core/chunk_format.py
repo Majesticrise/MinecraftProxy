@@ -21,7 +21,7 @@ from typing import Any
 from . import nbt
 from .biome_registry import PLACEHOLDER_BIOME, BiomeRegistry, normalize_biome_name
 from .datatypes import PacketBuffer
-from .legacy_blocks import legacy_state_id
+from .legacy_blocks import legacy_block_state, legacy_state_id
 from .legacy_items import LEGACY_TILE_IDS, normalize_block_entity
 from .logger import setup_logger
 
@@ -914,8 +914,14 @@ def _unpack_spanning_long_array(
     return values
 
 
-def _read_mid_section(buf: PacketBuffer, has_sky: bool, registry: Any) -> ChunkSection:
-    """解析 1.9 ~ 1.12.2 的单个 section（方块 + 内嵌光照）"""
+def _read_mid_section(
+    buf: PacketBuffer, has_sky: bool
+) -> tuple[list[int], bytes, bytes | None]:
+    """解析 1.9 ~ 1.12.2 的单个 section。
+
+    返回 (每位置的全局 id 列表, 方块光照, 天空光照)。全局 id 保留
+    `(block_id << 4) | metadata` 原始值，供门的上下半朝向后处理使用。
+    """
     bpe = buf.read_ubyte()
     if not (MID_MIN_BPE <= bpe <= MID_MAX_BPE):
         raise ChunkFormatError(f"mid 节位宽非法: {bpe}")
@@ -943,8 +949,21 @@ def _read_mid_section(buf: PacketBuffer, has_sky: bool, registry: Any) -> ChunkS
     block_light = buf.read(LIGHT_ARRAY_SIZE)
     sky_light = buf.read(LIGHT_ARRAY_SIZE) if has_sky else None
 
-    # 全局 id = (block_id << 4) | metadata -> 现代状态 id（同值只查一次）
-    cache: dict[int, int] = {}
+    if palette is not None:
+        if any(index >= len(palette) for index in indices):
+            raise ChunkFormatError("mid 调色板索引越界")
+        legacy = [palette[index] for index in indices]
+    else:
+        legacy = list(indices)
+    return legacy, block_light, sky_light
+
+
+def _mid_section_states(
+    legacy_ids: list[int], registry: Any, cache: dict[int, int] | None = None
+) -> list[int]:
+    """把全局 id 列表转成现代状态 id（同值只查一次）。"""
+    if cache is None:
+        cache = {}
 
     def to_state(global_id: int) -> int:
         if global_id in cache:
@@ -953,14 +972,83 @@ def _read_mid_section(buf: PacketBuffer, has_sky: bool, registry: Any) -> ChunkS
         cache[global_id] = state
         return state
 
-    if palette is not None:
-        mapped = [to_state(entry) for entry in palette]
-        if any(index >= len(mapped) for index in indices):
-            raise ChunkFormatError("mid 调色板索引越界")
-        states = [mapped[index] for index in indices]
-    else:
-        states = [to_state(index) for index in indices]
+    return [to_state(global_id) for global_id in legacy_ids]
 
+
+# 1.12 门（橡木/铁/云杉/白桦/丛林/金合欢/深色橡木），下半的朝向位
+_DOOR_IDS = {64, 71, 193, 194, 195, 196, 197}
+_DOOR_LOWER_FACING = ("east", "south", "west", "north")
+
+
+def _fix_door_upper_facing(
+    legacy_by_section: dict[int, list[int]],
+    states_by_section: dict[int, list[int]],
+    registry: Any,
+) -> None:
+    """补齐 1.12 门的上下半朝向/铰链。
+
+    1.12 的门只有下半记录朝向（0x1-0x2），只有上半记录铰链（0x1）与
+    充能（0x2）；直接导出会让上半朝北、下半铰链默认，视觉上错位。
+    这里按邻居把上半的朝向、下半的铰链/充能补齐（跨 section 也能处理）。
+    """
+    if registry is None or not getattr(registry, "loaded", False):
+        return
+    fixed = 0
+    for section_index in sorted(states_by_section):
+        states = states_by_section[section_index]
+        legacy = legacy_by_section[section_index]
+        prev = legacy_by_section.get(section_index - 1)
+        nxt = legacy_by_section.get(section_index + 1)
+        for i, value in enumerate(legacy):
+            block_id, meta = value >> 4, value & 0x0F
+            if block_id not in _DOOR_IDS:
+                continue
+            local_y = i >> 8
+            if meta & 8:  # 上半：朝向取下方半块
+                if local_y:
+                    below = legacy[i - 256]
+                elif prev is not None:
+                    below = prev[3840 + (i & 0xFF)]
+                else:
+                    continue
+                if below >> 4 != block_id or below & 8:
+                    continue
+                name, _ = legacy_block_state(block_id, below & 0x0F)
+                if name is None:
+                    continue
+                state = registry.state_id_for(name, {
+                    "facing": _DOOR_LOWER_FACING[below & 3],
+                    "half": "upper",
+                    "hinge": "right" if meta & 1 else "left",
+                    "powered": "true" if meta & 2 else "false",
+                })
+                if state is not None:
+                    states[i] = int(state)
+                    fixed += 1
+            else:  # 下半：铰链/充能取上方半块
+                if local_y == 15:
+                    above = nxt[i & 0xFF] if nxt is not None else None
+                else:
+                    above = legacy[i + 256]
+                if above is None or above >> 4 != block_id or not (above & 8):
+                    continue
+                name, props = legacy_block_state(block_id, meta)
+                if name is None or "facing" not in props:
+                    continue
+                merged = dict(props)
+                merged["hinge"] = "right" if above & 1 else "left"
+                merged["powered"] = "true" if above & 2 else "false"
+                state = registry.state_id_for(name, merged)
+                if state is not None:
+                    states[i] = int(state)
+                    fixed += 1
+    if fixed:
+        logger.debug(f"门朝向/铰链补齐: {fixed} 个方块")
+
+
+def _finish_mid_section(
+    states: list[int], block_light: bytes, sky_light: bytes | None
+) -> ChunkSection:
     palette_out, indices_out, bits, single = _palettize_states(states)
     section = ChunkSection(
         block_count=sum(1 for state in states if state != 0),
@@ -1059,11 +1147,14 @@ def parse_mid_chunk_data_packet(
         for has_sky in (True, False):
             try:
                 sec_buf = PacketBuffer(data)
-                sections: dict[int, ChunkSection] = {}
+                legacy_by_section: dict[int, list[int]] = {}
+                lights: dict[int, tuple[bytes, bytes | None]] = {}
                 for section_index in included:
-                    sections[section_index] = _read_mid_section(
-                        sec_buf, has_sky, registry
+                    legacy, block_light, sky_light = _read_mid_section(
+                        sec_buf, has_sky
                     )
+                    legacy_by_section[section_index] = legacy
+                    lights[section_index] = (block_light, sky_light)
                 chunk_biomes: list[int] | None = None
                 remaining = sec_buf.remaining
                 if remaining == LEGACY_BIOME_COUNT:
@@ -1074,6 +1165,22 @@ def parse_mid_chunk_data_packet(
                     # groundUp=true 的完整区块应带群系；不过部分服务端省略，
                     # 保持容忍（缺群系只影响颜色，不影响方块）。
                     pass
+                cache: dict[int, int] = {}
+                states_by_section = {
+                    index: _mid_section_states(legacy_by_section[index],
+                                               registry, cache)
+                    for index in included
+                }
+                # 门的上半在 1.12 不存朝向：先把所有 section 转成状态，
+                # 再按相邻半块补齐，最后才做调色板化
+                _fix_door_upper_facing(
+                    legacy_by_section, states_by_section, registry
+                )
+                sections = {
+                    index: _finish_mid_section(states_by_section[index],
+                                               *lights[index])
+                    for index in included
+                }
                 parsed_map = sections
                 biomes = chunk_biomes
                 break
