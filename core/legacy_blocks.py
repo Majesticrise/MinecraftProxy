@@ -8,8 +8,13 @@
 必须有一张对照表。
 
 本模块把 1.8 ~ 1.12.2 的 `(block_id, metadata)` 解析为现代方块名
-（`minecraft:xxx`），再交给 `BlockStateRegistry.state_id_for_name()` 得到
+（`minecraft:xxx`），再交给 `BlockStateRegistry.state_id_for()` 得到
 现代全局状态 ID，从而让旧版区块能写进现代 NBT。
+
+没有专门规则的方块（栅栏、玻璃板、藤蔓、墙等）会退到
+`state_id_for_name()`，即注册表声明的默认状态：`waterlogged=false`、
+四向连接为 false。1.13+ 的连接位由游戏在放置/邻居更新时维护，这里不
+推断（导出后相邻的栅栏/玻璃板可能显示为未连接，属已知限制）。
 
 设计取舍
 --------

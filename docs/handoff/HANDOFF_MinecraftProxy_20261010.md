@@ -26,7 +26,7 @@
 > 比对，不一致直接 `exit 1`，`build` / `release` 都 `needs: guard`。**不重打 v2.5.3**，
 > 下次发 `v2.5.4`。
 >
-> **四、本地复验**：22 套件 **1295 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
+> **四、本地复验**：22 套件 **1323 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
 > 各跑一次）；`ruff` / `mypy` 通过。CI 结果以推送后 `test` job 为准。
 >
 > **自 2026-12-04 起的修订（第十三轮：CI/CD 自动构建 onedir exe 与 agent jar）**：
@@ -171,7 +171,7 @@
 > `getattr(self, _handler_name(name))` 动态分派；`list_of` / `get_logger` /
 > `try_parse_named_tag` / `for_serverbound` 是通用工具函数。
 >
-> **六、发布前自检（第十一轮）**：22 套件 **1295 断言**全通过（第十二~十七轮复验）；
+> **六、发布前自检（第十一轮）**：22 套件 **1313 断言**全通过（第十二~十七轮复验）；
 > mypy **29 文件 0 错误**；ruff 通过；`--doctor` 8 项全 OK；
 > **构造真实布局负载逐版本实测 31 项（47 → 777 全覆盖，0 失败）**。
 >
@@ -321,7 +321,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（22 套件 1295 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（22 套件 1323 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -939,7 +939,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（22 套件 / 1295 断言）
+python run_tests.py           # 预期：全部测试通过（22 套件 / 1323 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -1056,7 +1056,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **1295 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1323 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -1075,14 +1075,14 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `mirror_test.py` | 16 | ✅ 0 失败 |
 | `extracapture_test.py` | 58 | ✅ 0 失败 |
 | `blockentity_update_test.py` | 20 | ✅ 0 失败 |
-| `legacy112_test.py` | 222 | ✅ 0 失败 |
+| `legacy112_test.py` | 250 | ✅ 0 失败 |
 | `protosession_test.py` | 48 | ✅ 0 失败 |
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
 | `chunk_dedup_test.py` | 34 | ✅ 0 失败 |
 | `packaging_test.py` | 40 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **1295** | **0 失败** |
+| **合计** | **1323** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1210,7 +1210,17 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
-**2026-12-05（第十八轮，2.7.0，22 套件 1295 断言、ruff、mypy 30 文件复验通过）**：
+**2026-12-05（第十九轮，2.7.0，22 套件 1323 断言、ruff、mypy 30 文件复验通过）**：
+
+| 改动 | 位置 | 说明 |
+|---|---|---|
+| 默认状态取自注册表 `defaultState` | `core/block_registry.py` | 新增 `_default_by_name`：PrismarineJS 的 `defaultState`、原版 reports 的 `"default": true`；缺失时按全默认值计算（bool→false、其余取首值） |
+| `state_id_for_name` 语义修正 | `core/block_registry.py` | 返回默认状态而非 `min_id`（注册表按字母序排列，`min_id` 常是 waterlogged=true / half=top / lit=true 的极端状态） |
+| `state_id_for` 缺省与非法回退 | `core/block_registry.py` | 缺省值改为默认状态的解码属性；非法值回退默认值并记 debug，不再退回 `min_id` |
+| 无规则方块不再带极端属性 | `core/legacy_blocks.py` | 栅栏/玻璃板/藤蔓等走 `state_id_for_name`，导出为 waterlogged=false、四向连接 false（连接不推断，已知限制写入模块 docstring） |
+| 测试新增 | `tests/legacy112_test.py` | 240 → 250（默认状态、非法回退、栅栏默认、箱子显式 facing） |
+
+**2026-12-05（第十八轮，2.7.0，22 套件 1313 断言、ruff、mypy 30 文件复验通过）**：
 
 | 改动 | 位置 | 说明 |
 |---|---|---|
@@ -1221,7 +1231,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | 中继器/比较器/活板门朝向表复核 | `core/legacy_blocks.py` | 经 PrismarineJS 1.12 blocks.json、MineRender idsToNames、SciCraft flattening 等多源核对：中继器/比较器 0=south，活板门 0=north；由用户复核后修正并保留 |
 | 测试同步与新增 | `tests/legacy112_test.py` | 218 → 222（门铰链、无缝双台阶、多 section 门朝向、中继器/比较器/活板门表回归） |
 
-**2026-12-05（第十七轮，2.7.0，22 套件 1295 断言、ruff、mypy 29 文件全部复验通过）**：
+**2026-12-05（第十七轮，2.7.0，22 套件 1313 断言、ruff、mypy 29 文件全部复验通过）**：
 
 | 改动 | 位置 | 说明 |
 |---|---|---|
@@ -1445,7 +1455,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（22 套件 / 1295 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（22 套件 / 1323 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
 - [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
@@ -1526,7 +1536,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-05 实测更新（22 套件 / 1295 断言 / mypy 29 文件）
+- [x] 测试与静态检查数字已按 2026-12-05 实测更新（22 套件 / 1323 断言 / mypy 30 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

@@ -183,6 +183,9 @@ class BlockStateRegistry:
         self._ranges: list[tuple[int, int, str, list[dict[str, Any]]]] = []
         self._mins: list[int] = []
         self._by_name: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        # 每个方块的默认状态 ID（注册表声明的 defaultState / reports 的 "default": true）
+        self._default_by_name: dict[str, int] = {}
+        self._pending_defaults: dict[str, int] = {}
         self.source: str = "空（未加载）"
         self.air_state_id: int = 0
         self._cache: dict[int, BlockState | None] = {}
@@ -230,6 +233,11 @@ class BlockStateRegistry:
         self._mins = [item[0] for item in self._ranges]
         for min_id, max_id, name, meta in self._ranges:
             self._by_name[name] = (min_id, max_id, meta)
+        self._default_by_name = {}
+        for name, default_id in self._pending_defaults.items():
+            entry = self._by_name.get(name)
+            if entry is not None and entry[0] <= default_id <= entry[1]:
+                self._default_by_name[name] = default_id
         for min_id, _max, name, _meta in self._ranges:
             if name in ("minecraft:air", "air"):
                 self.air_state_id = min_id
@@ -252,6 +260,9 @@ class BlockStateRegistry:
                 name = "minecraft:" + name
             states_meta = block.get("states") or []
             registry._ranges.append((min_id, max_id, name, states_meta))
+            default_state = block.get("defaultState")
+            if isinstance(default_state, int):
+                registry._pending_defaults[name] = default_state
         if not registry._ranges:
             raise BlockRegistryError("PrismarineJS 数据中未找到任何方块")
         registry._finalize()
@@ -271,6 +282,11 @@ class BlockStateRegistry:
             ids = [s.get("id") for s in states if isinstance(s.get("id"), int)]
             if not ids:
                 continue
+            for state in states:
+                if (isinstance(state, dict) and state.get("default") is True
+                        and isinstance(state.get("id"), int)):
+                    registry._pending_defaults[block_name] = state["id"]
+                    break
             prop_names = list((block.get("properties") or {}).keys())
             states_meta = []
             for prop in prop_names:
@@ -393,29 +409,78 @@ class BlockStateRegistry:
         return state.name if state else None
 
     def state_id_for_name(self, name: str) -> int | None:
-        """按方块名称反查最小状态 ID（无属性时即默认状态）；未知返回 None。
+        """按方块名称反查默认状态 ID；未知返回 None。
 
+        默认状态优先取注册表声明的 `defaultState`（PrismarineJS 的
+        `defaultState` / 原版 reports 的 `"default": true`），缺失时按
+        「全默认值」计算——不能取 min_id：注册表按字母序排列状态，
+        min_id 往往是最极端的那个（waterlogged=true / lit=true /
+        powered=true / half=top）。
         同时兼容带 / 不带 `minecraft:` 前缀的写法。
         """
-        entry = self._find_entry(name)
-        return entry[0] if entry else None
+        return self._default_state_id(name)
 
     def state_id_for(self, name: str,
                      properties: dict[str, str] | None = None) -> int | None:
         """
         按「方块名称 + 属性组合」反查全局状态 ID。
 
-        `properties` 为空时等价于 `state_id_for_name`（最小状态）。
-        属性缺失 / 取值非法时回退到最小状态并记 debug 日志
+        `properties` 为空时返回默认状态。
+        属性缺失 / 取值非法时沿用默认状态里该属性的值并记 debug 日志
         （宁可朝向默认，也不要把方块变成空气）。
         """
         entry = self._find_entry(name)
         if entry is None:
             return None
-        min_id, _max_id, meta = entry
+        min_id, max_id, meta = entry
+        default_id = self._default_state_id(name)
+        if default_id is None:
+            return None
         if not properties or not meta:
-            return min_id
+            return default_id
 
+        values_list = self._property_values(meta)
+        defaults = self._decode_properties(default_id - min_id, meta)
+        if not defaults:
+            defaults = self._heuristic_defaults(meta)
+
+        offset = 0
+        for index, prop in enumerate(meta):
+            prop_name = str(prop.get("name"))
+            values = values_list[index]
+            value = properties.get(prop_name, defaults.get(prop_name))
+            if value is None or str(value) not in values:
+                fallback = defaults.get(prop_name, values[0])
+                logger.debug(
+                    f"属性缺失/非法 {name} {prop_name}={value}，回退默认值 {fallback}"
+                )
+                value = fallback if str(fallback) in values else values[0]
+            value = str(value).lower() if prop.get("type") == "bool" else str(value)
+            offset = offset * len(values) + values.index(value)
+        return min(min_id + offset, max_id)
+
+    def _default_state_id(self, name: str) -> int | None:
+        """方块默认状态 ID：优先注册表声明的 defaultState，其次按全默认值计算。"""
+        entry = self._find_entry(name)
+        if entry is None:
+            return None
+        min_id, max_id, meta = entry
+        declared = self._default_by_name.get(self._entry_key(name))
+        if declared is not None and min_id <= declared <= max_id:
+            return declared
+        if not meta:
+            return min_id
+        return min(min_id + self._all_default_offset(meta), max_id)
+
+    def _entry_key(self, name: str) -> str:
+        """把调用方名称映射到 `_by_name` 里的规范键（带 minecraft: 前缀）。"""
+        for candidate in (name, "minecraft:" + name, name.removeprefix("minecraft:")):
+            if candidate in self._by_name:
+                return candidate
+        return name
+
+    @staticmethod
+    def _property_values(meta: list[dict[str, Any]]) -> list[list[str]]:
         values_list: list[list[str]] = []
         for prop in meta:
             values = prop.get("values")
@@ -426,26 +491,33 @@ class BlockStateRegistry:
                 else:
                     values = [str(i) for i in range(num)]
             values_list.append([str(v) for v in values])
+        return values_list
 
-        # 未显式给出的属性沿用默认状态的值（例如 waterlogged=false），
-        # 这样调用方只需传自己关心的属性。
-        default_state = self.name_for(min_id)
-        defaults = default_state.properties if default_state else {}
-
-        offset = 0
-        for index, prop in enumerate(meta):
+    @staticmethod
+    def _heuristic_defaults(meta: list[dict[str, Any]]) -> dict[str, str]:
+        """无法从注册表取默认状态时的保守缺省：bool→false，其余→首值。"""
+        defaults: dict[str, str] = {}
+        for prop in meta:
             prop_name = str(prop.get("name"))
-            values = values_list[index]
-            value = properties.get(prop_name, defaults.get(prop_name))
-            if value is None:
-                logger.debug(f"属性缺失 {name} {prop_name}，回退默认状态")
-                return min_id
-            value = str(value).lower() if prop.get("type") == "bool" else str(value)
-            if value not in values:
-                logger.debug(f"属性取值非法 {name} {prop_name}={value}，回退默认状态")
-                return min_id
-            offset = offset * len(values) + values.index(value)
-        return min_id + offset
+            if prop.get("type") == "bool":
+                defaults[prop_name] = "false"
+                continue
+            values = prop.get("values")
+            defaults[prop_name] = str(values[0]) if values else "0"
+        return defaults
+
+    @staticmethod
+    def _all_default_offset(meta: list[dict[str, Any]]) -> int:
+        """按「全默认值」计算区间偏移（bool 取 false，其余取首值）。"""
+        offset = 0
+        for prop in meta:
+            values = prop.get("values")
+            count = len(values) if values else int(prop.get("num_values") or 2)
+            if count <= 0:
+                continue
+            index = 1 if prop.get("type") == "bool" and count == 2 else 0
+            offset = offset * count + index
+        return offset
 
     def _find_entry(self, name: str) -> tuple[int, int, list[dict[str, Any]]] | None:
         """按名称查 _by_name 条目（兼容带 / 不带 minecraft: 前缀）"""

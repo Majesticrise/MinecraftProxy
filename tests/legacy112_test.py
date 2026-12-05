@@ -662,6 +662,113 @@ def test_metadata_properties():
     check("无属性方块沿用原名", legacy_block_state(1, 0) == ("stone", {}))
 
 
+def test_default_property_values():
+    """缺省属性必须取「合理默认值」，而不是注册表最小状态的极端值。
+
+    注册表按字母序排列状态，min_id 常是 waterlogged=true / lit=true /
+    powered=true / open=true / half=top。若拿 min_id 的属性当默认值，
+    1.12 的台阶会被导出成「被水淹没」、熔炉「燃烧中」、门「打开且充能」。
+    """
+    print("\n== 缺省属性默认值 ==")
+    reg = _REGISTRY
+    if reg is None:
+        print("  [SKIP] 缺少注册表数据")
+        return
+
+    def state_of(bid, meta):
+        sid = legacy_state_id(bid, meta, reg)
+        return reg.name_for(sid) if sid is not None else None
+
+    # 台阶：waterlogged 必须是 false
+    for bid, meta, want in ((43, 0, "double"), (44, 0, "bottom"),
+                            (44, 8, "top"), (181, 0, "double")):
+        st = state_of(bid, meta)
+        props = dict(st.properties) if st else {}
+        check(f"{bid}:{meta} waterlogged=false",
+              props.get("waterlogged") == "false", f"{props}")
+        check(f"{bid}:{meta} type={want}",
+              props.get("type") == want, f"{props}")
+
+    # 楼梯：half=bottom（不是 top）、waterlogged=false
+    st = state_of(53, 3)
+    props = dict(st.properties) if st else {}
+    check("楼梯 half=bottom", props.get("half") == "bottom", f"{props}")
+    check("楼梯 waterlogged=false",
+          props.get("waterlogged") == "false", f"{props}")
+
+    # 门：powered/open 必须是 false
+    st = state_of(64, 8)
+    props = dict(st.properties) if st else {}
+    check("门上半 powered=false", props.get("powered") == "false", f"{props}")
+    check("门上半 open=false", props.get("open") == "false", f"{props}")
+    check("门上半 hinge=left（bit0=0）",
+          props.get("hinge") == "left", f"{props}")
+    st = state_of(64, 9)
+    props = dict(st.properties) if st else {}
+    check("门上半 hinge=right（bit0=1）",
+          props.get("hinge") == "right", f"{props}")
+
+    # 熔炉：lit 必须是 false
+    st = state_of(61, 2)
+    props = dict(st.properties) if st else {}
+    check("熔炉 lit=false", props.get("lit") == "false", f"{props}")
+
+    # 显式给出的属性必须生效（不能被默认值覆盖）
+    for meta, axis in ((0, "y"), (4, "x"), (8, "z")):
+        st = state_of(17, meta)
+        props = dict(st.properties) if st else {}
+        check(f"原木 17:{meta} axis={axis}",
+              props.get("axis") == axis, f"{props}")
+
+
+def test_default_state_api():
+    """state_id_for_name / state_id_for 的默认状态与回退语义。
+
+    默认状态必须来自注册表声明的 `defaultState`：注册表按字母序排列状态，
+    min_id 往往是 waterlogged=true / half=top / lit=true 的极端状态。
+    """
+    print("\n== 默认状态 API ==")
+    reg = _REGISTRY
+    if reg is None:
+        print("  [SKIP] 缺少注册表数据")
+        return
+
+    def props(name, sid):
+        entry = reg._find_entry(name)
+        return reg._decode_properties(sid - entry[0], entry[2]) if entry else {}
+
+    stairs = reg.state_id_for_name("oak_stairs")
+    check("oak_stairs 默认状态 half=bottom",
+          props("oak_stairs", stairs).get("half") == "bottom",
+          f"{props('oak_stairs', stairs)}")
+    check("oak_stairs 默认状态 waterlogged=false",
+          props("oak_stairs", stairs).get("waterlogged") == "false")
+    check("stone_slab 默认状态 type=bottom",
+          props("stone_slab", reg.state_id_for_name("stone_slab")).get("type")
+          == "bottom")
+    check("furnace 默认状态 lit=false",
+          props("furnace", reg.state_id_for_name("furnace")).get("lit") == "false")
+    check("oak_door 默认状态 half=lower",
+          props("oak_door", reg.state_id_for_name("oak_door")).get("half") == "lower")
+
+    invalid = reg.state_id_for("furnace", {"facing": "bogus"})
+    check("非法 facing 回退默认状态",
+          invalid == reg.state_id_for_name("furnace"),
+          f"{props('furnace', invalid)}")
+
+    fence = legacy_state_id(85, 0, reg)
+    fp = props("oak_fence", fence)
+    check("栅栏 waterlogged=false", fp.get("waterlogged") == "false", f"{fp}")
+    check("栅栏四向连接=false",
+          all(fp.get(k) == "false" for k in ("north", "south", "east", "west")),
+          f"{fp}")
+
+    chest = legacy_state_id(54, 3, reg)
+    cp = props("chest", chest)
+    check("箱子 facing=south", cp.get("facing") == "south", f"{cp}")
+    check("箱子 waterlogged=false", cp.get("waterlogged") == "false", f"{cp}")
+
+
 def test_facing_tables():
     """朝向表必须与 1.12 官方 metadata 语义一致。
 
@@ -730,6 +837,8 @@ def main():
     test_legacy_entities()
     test_detection()
     test_metadata_properties()
+    test_default_property_values()
+    test_default_state_api()
     test_facing_tables()
 
     print("\n" + "=" * 62)

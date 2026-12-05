@@ -86,8 +86,10 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 > （`Spawn Mob`/`Spawn Object`/`Spawn Player`/`Entity Metadata`）同样捕获。
 > 门的上半在 1.12 不记录朝向，导出时按下方半块补齐（跨 section 也可）。
 > 属性还原是**近似**的：楼梯的 `shape`（内外角）、栅栏/玻璃板/藤蔓的邻居
-> 连接位在 1.12 不存 metadata，保持默认值；1.8 的门 metadata 语义与 1.9+
-> 不同，按 1.9+ 解释。
+> 连接位在 1.12 不存 metadata，保持注册表默认值（`waterlogged=false`、连接位
+> `false`）；1.8 的门 metadata 语义与 1.9+ 不同，按 1.9+ 解释。缺省与非法
+> 属性一律回退到注册表声明的默认状态（`defaultState`），不会带出
+> `waterlogged=true` / `lit=true` / `powered=true`。
 >
 > **关于 1.13 – 1.15.2**：这段的区块包结构与上述又不同（「直接数组 + 平铺数据」
 > 过渡格式），目前没有对应的解析器，区块会**解析失败但不影响转发**
@@ -458,7 +460,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 22 个套件共 1295 条断言，全部通过：
+当前 22 个套件共 1323 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -477,7 +479,7 @@ python tests/audit.py              # 能力边界审计
 | `mirror_test.py` | 16 | **镜像模式**（协议 magic / 登录链端到端 / 真实固件落盘 / STATUS 静默） |
 | `extracapture_test.py` | 58 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
 | `blockentity_update_test.py` | 20 | **方块实体更新**（同坐标去重 / 缺 id 继承 / 空 NBT 忽略 / 已落盘区块读改写 / 会话收尾兜底 / 展示框 Facing 与 ItemRotation） |
-| `legacy112_test.py` | 222 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
+| `legacy112_test.py` | 250 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
 | `protosession_test.py` | 48 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
