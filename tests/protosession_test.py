@@ -313,6 +313,8 @@ def test_equipment_and_metadata():
     tracker = EntityTracker()
     names = {1: "minecraft:zombie", 2: "minecraft:item_frame"}
     check(tracker.on_spawn_entity(_spawn_payload(5, 1), names), "spawn zombie")
+    # 高位 UUID：验证装备等附加字段存在时仍能按有符号 32 位序列化
+    tracker._entities[5][1].uuid_bytes = bytes.fromhex("ffffffff7dec11d0a76500a0c91e6bf6")
     check(tracker.on_spawn_entity(_spawn_payload(6, 2), names), "spawn item_frame")
 
     # 装备：主手石头 + 头盔钻石（最后一项 slot 带终止位）
@@ -339,6 +341,10 @@ def test_equipment_and_metadata():
     armor = entry.get("ArmorItems")
     check(armor is not None and len(armor) == 4
           and str(armor[3]["id"]) == "minecraft:diamond", "ArmorItems 顺序=[靴,腿,胸,头]")
+    uuid_vals = list(entry["UUID"])
+    check(len(uuid_vals) == 4 and all(-2 ** 31 <= v <= 2 ** 31 - 1 for v in uuid_vals)
+          and nbt.build_root({"Entities": nbt.List(nbt.TAG_COMPOUND, [entry])}, ""),
+          "高位 UUID 按有符号写入且可序列化")
 
     # 元数据：血量（float @ 9）+ 展示框内容（item_stack）
     metadata = {

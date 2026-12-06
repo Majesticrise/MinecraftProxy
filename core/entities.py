@@ -428,13 +428,14 @@ class EntityTracker:
 
         total = 0
         for (dimension, cx, cz), entities in buckets.items():
-            root = {
-                "DataVersion": nbt.Int(data_version),
-                "Position": nbt.IntArray([cx, cz]),
-                "Entities": nbt.List(nbt.TAG_COMPOUND, entities),
-            }
-            raw = nbt.build_root(root, "")
             try:
+                # 单个区块的 NBT 构建失败只跳过该区块，不中断其余区块
+                root = {
+                    "DataVersion": nbt.Int(data_version),
+                    "Position": nbt.IntArray([cx, cz]),
+                    "Entities": nbt.List(nbt.TAG_COMPOUND, entities),
+                }
+                raw = nbt.build_root(root, "")
                 ok = await save_chunk_fn(zlib.compress(raw, 6), cx, cz, dimension)
                 if ok:
                     total += len(entities)
@@ -511,6 +512,25 @@ def _read_legacy_slot(buf: PacketBuffer,
     return normalized if normalized is not None else item
 
 
+def _uuid_to_nbt_int_array(uuid_bytes: bytes) -> nbt.IntArray | None:
+    """
+    把 16 字节 UUID 转成 NBT 的 4×Int（TAG_IntArray）。
+
+    NBT 的 TAG_Int 是**有符号** 32 位（-2^31..2^31-1），而 Java 版 UUID 的每个
+    4 字节分组按无符号解释是 0..2^32-1。因此必须用 ``signed=True`` 解析，
+    否则任一分组最高位为 1 时，``nbt.build_root`` 里的 ``struct.pack(">i")``
+    会抛 ``struct.error: argument out of range``，导致整块实体快照写盘失败。
+
+    长度不是 16 时返回 None，由调用方跳过 UUID 字段（不阻断实体其余字段写出）。
+    """
+    if len(uuid_bytes) != 16:
+        return None
+    return nbt.IntArray([
+        int.from_bytes(uuid_bytes[i:i + 4], "big", signed=True)
+        for i in range(0, 16, 4)
+    ])
+
+
 def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "id": nbt.String(rec.type_name),
@@ -522,13 +542,10 @@ def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
                                              nbt.Float(rec.pitch * 360.0 / 256.0)]),
     }
     try:
-        # UUID(16B) -> 4×Int（高位在前）
-        entry["UUID"] = nbt.IntArray([
-            int.from_bytes(rec.uuid_bytes[0:4], "big"),
-            int.from_bytes(rec.uuid_bytes[4:8], "big"),
-            int.from_bytes(rec.uuid_bytes[8:12], "big"),
-            int.from_bytes(rec.uuid_bytes[12:16], "big"),
-        ])
+        # UUID(16B) -> 4×有符号 Int（高位在前）
+        uuid_array = _uuid_to_nbt_int_array(rec.uuid_bytes)
+        if uuid_array is not None:
+            entry["UUID"] = uuid_array
     except Exception:
         pass
 

@@ -29,7 +29,7 @@ from core.chunk_extractor import ChunkExtractor
 from core.chunk_format import ChunkSection, ParsedChunk, build_chunk_nbt, compress_chunk_nbt
 from core.containers import container_entity_id, parse_window_items
 from core.datatypes import write_varint
-from core.entities import EntityTracker
+from core.entities import EntityRecord, EntityTracker, _entity_nbt
 from core.level_dat import ensure_world_metadata
 from core.maps import MapCollector
 from core.protocol import ProtocolParser
@@ -249,7 +249,8 @@ def test_maps():
 def test_entities():
     tracker = EntityTracker()
     names = {50: "minecraft:zombie", 9: "minecraft:cow"}
-    uuid_a = bytes(range(16))
+    # 高位 UUID：任一分组最高位为 1（0xffffffff / 0x7dec11d0 / 0xa76500a0 / 0xc91e6bf6）
+    uuid_a = bytes.fromhex("ffffffff7dec11d0a76500a0c91e6bf6")
 
     def spawn(eid, etype, x, y, z, uid):
         return (write_varint(eid) + uid + write_varint(etype)
@@ -305,6 +306,29 @@ def test_entities():
 
 
 # ---------------------------------------------------------------- 位置/出生点
+def test_uuid_high_bit():
+    """UUID 任一分组最高位为 1 时，NBT IntArray 必须按有符号写入（回归 struct.error）"""
+    high = bytes.fromhex("ffffffff7dec11d0a76500a0c91e6bf6")
+    rec = EntityRecord("minecraft:pig", high, 0.0, 64.0, 0.0, 0, 0)
+    entry = _entity_nbt(rec, 3955)
+    try:
+        raw = nbt.build_root({"Entities": nbt.List(nbt.TAG_COMPOUND, [entry])}, "")
+        check(len(raw) > 0, "高位 UUID 实体 NBT 可序列化")
+    except struct.error as exc:
+        check(False, f"高位 UUID 序列化抛异常: {exc}")
+    values = list(entry["UUID"])
+    check(len(values) == 4 and all(-2 ** 31 <= v <= 2 ** 31 - 1 for v in values),
+          f"UUID 4×有符号 Int (got {values})")
+    rebuilt = b"".join(struct.pack(">i", v) for v in values)
+    check(rebuilt == high, "有符号 Int 回拼 == 原 UUID 字节")
+    # 零 UUID 不受影响
+    zero = list(_entity_nbt(EntityRecord("minecraft:pig", bytes(16), 0, 0, 0, 0, 0), 3955)["UUID"])
+    check(zero == [0, 0, 0, 0], "零 UUID 仍为 4 个 0")
+    # 长度异常：跳过 UUID 字段，其余字段照常
+    short = _entity_nbt(EntityRecord("minecraft:pig", b"\x00" * 12, 0, 0, 0, 0, 0), 3955)
+    check("UUID" not in short and "id" in short, "异常长度 UUID 跳过字段但不阻断")
+
+
 def test_position_and_spawn():
     parser = ProtocolParser(world_dir=tempfile.gettempdir(), allow_download=False)
     parser._on_position(struct.pack(">ddd", 12.5, 70.0, -3.5) + b"\x00" * 10)
@@ -345,6 +369,7 @@ def main() -> int:
     test_block_entity_update_merge()
     test_maps()
     test_entities()
+    test_uuid_high_bit()
     test_position_and_spawn()
     test_doctor()
     print(f"\n附加捕获测试: {PASS} 通过, {FAIL} 失败")
