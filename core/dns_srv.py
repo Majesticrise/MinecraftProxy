@@ -147,8 +147,14 @@ def _is_ipv4(text: str) -> bool:
 def _windows_dns_servers() -> list[str]:
     """从注册表读各网卡配置的 DNS 服务器"""
     servers: list[str] = []
+    if os.name != "nt":
+        return servers
     try:
-        import winreg
+        # 动态导入：winreg 只在 Windows 存在，且 typeshed 在非 Windows 平台
+        # 不提供其属性，直接 import 会让 Linux 上的 mypy 报 attr-defined
+        import importlib
+
+        winreg = importlib.import_module("winreg")
     except ImportError:
         return servers
     try:
