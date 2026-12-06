@@ -176,6 +176,9 @@ _PRISMARINE_ALIASES: dict[str, str] = {
     "position_look": "Position Look",
     "success": "Login Success",
     "compression": "Set Compression",
+    # 1.20.2+ 的 protocol.json 把登录压缩包命名为 compress（早期版本叫
+    # compression）。漏掉它会拿不到压缩阈值，后续压缩帧被当明文拆包。
+    "compress": "Set Compression",
     "encryption_begin": "Encryption Request",
     "login_start": "Login Start",
     # 容器
@@ -209,6 +212,11 @@ _PRISMARINE_ALIASES: dict[str, str] = {
     "registry_data": "Registry Data",
     "finish_configuration": "Finish Configuration",
     "acknowledge_configuration": "Acknowledge Configuration",
+    # 部分版本目录把 serverbound 的配置确认命名为 configuration_acknowledged，
+    # 与 acknowledge_configuration 语义相同（都驱动 CONFIGURATION -> PLAY）
+    "configuration_acknowledged": "Acknowledge Configuration",
+    # play 阶段的断开包在部分目录叫 kick_disconnect，复用 Disconnect 处理器
+    "kick_disconnect": "Disconnect",
 }
 
 

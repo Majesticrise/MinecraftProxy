@@ -456,12 +456,47 @@ def test_double_chest_split():
     check(_items_at(root, 1, 5, 0) is None, "邻居未被波及")
 
 
+def test_modern_table_aliases():
+    """1.21.11（协议 774）动态表：compress 等别名必须落到处理器上"""
+    print("\n== 1.21.11 动态包表别名 ==")
+    import json
+
+    from core.protocol import _handler_name
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "core", "data", "protocol_774.json",
+    )
+    with open(path, encoding="utf-8") as f:
+        proto774 = json.load(f)
+    tables = extract_packet_tables(proto774)
+    login_c = tables.get("LOGIN_CLIENTBOUND", {})
+    play_c = tables.get("PLAY_CLIENTBOUND", {})
+    play_s = tables.get("PLAY_SERVERBOUND", {})
+
+    check(login_c.get("Set Compression") == 0x03,
+          "compress 别名 -> Set Compression (0x03)")
+    check(play_c.get("Disconnect") == 0x20, "kick_disconnect 别名 -> Disconnect (0x20)")
+    check("Acknowledge Configuration" in play_s,
+          "configuration_acknowledged 别名 -> Acknowledge Configuration")
+    for name in ("Set Compression", "Disconnect", "Acknowledge Configuration"):
+        check(getattr(ProtocolParser, _handler_name(name), None) is not None,
+              f"{name} 有处理器")
+
+    parser = ProtocolParser(allow_download=False)
+    parser._dispatch("Set Compression", write_varint(256))
+    check(parser.compression_threshold == 256, "Set Compression 写入压缩阈值")
+    parser._dispatch("compress", write_varint(64))
+    check(parser.compression_threshold == 64, "兜底 _on_compress 同样生效")
+
+
 def main() -> int:
     print("== 运行时协议数据测试 ==")
     test_evaluator_and_tables()
     test_set_slot_flow()
     test_equipment_and_metadata()
     test_double_chest_split()
+    test_modern_table_aliases()
     print(f"\n===== 运行时协议测试: {PASS} 通过, {FAIL} 失败 =====")
     return 1 if FAIL else 0
 

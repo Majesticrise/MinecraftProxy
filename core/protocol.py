@@ -549,6 +549,9 @@ class ProtocolParser:
         self.compression_threshold = threshold
         logger.info(f"服务器设置压缩阈值: {threshold}")
 
+    # 兜底：若某张动态表仍把该包命名为 compress（旧表/缓存），也能正确解析
+    _on_compress = _on_set_compression
+
     def _on_encryption_request(self, payload: bytes) -> None:
         """
         服务器要求加密 —— 正版验证（online-mode=true）的标志。
