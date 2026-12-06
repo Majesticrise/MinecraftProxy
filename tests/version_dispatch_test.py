@@ -87,6 +87,7 @@ def test_precheck_classify():
 
     check("[800] 未知协议 -> 未验证", classify(800)[0].startswith("⚠️"))
     check("[None] 无协议号 -> 未知", classify(None)[0] == "?")
+    check("[-1] 隐藏协议号 -> 未验证", classify(-1)[0].startswith("⚠️"))
 
 
 def main():

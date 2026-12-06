@@ -33,6 +33,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.console import safe_console  # noqa: E402
+from core.dns_srv import resolve_minecraft_target  # noqa: E402
 from core.packet_ids import PROTOCOL_VERSION_NAMES  # noqa: E402
 from core.protocol import chunk_format_family  # noqa: E402
 from core.varint import VarInt  # noqa: E402
@@ -64,6 +65,13 @@ def parse_address(addr: str) -> tuple[str, int]:
     return addr, DEFAULT_PORT
 
 
+def has_explicit_port(addr: str) -> bool:
+    """用户是否显式写了端口（显式端口时不查 SRV，与原版客户端一致）"""
+    if addr.startswith("["):
+        return "]:" in addr
+    return addr.count(":") == 1 and addr.rsplit(":", 1)[1].isdigit()
+
+
 def _read_varint_sock(sock: socket.socket) -> int:
     """从 socket 逐字节读一个 VarInt（Status 响应很小，无需缓冲池）"""
     result = 0
@@ -88,13 +96,18 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(chunks)
 
 
-def query_status(host: str, port: int, timeout: float = TIMEOUT) -> dict:
-    """发送 Status 请求，返回服务器返回的 JSON（dict）"""
+def query_status(host: str, port: int, timeout: float = TIMEOUT,
+                 handshake_host: str | None = None) -> dict:
+    """发送 Status 请求，返回服务器返回的 JSON（dict）
+
+    `handshake_host` 用于 SRV 场景：连接的是 SRV 目标，但握手包里的
+    Host 字段仍应是用户输入的原始域名。
+    """
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
 
         # 1) Handshake: proto=-1(探测) host port next_state=1
-        host_bytes = host.encode("utf-8")
+        host_bytes = (handshake_host or host).encode("utf-8")
         body = (
             VarInt.write(0x00)
             + VarInt.write(-1)
@@ -126,6 +139,8 @@ def classify(protocol: int | None) -> tuple[str, str]:
     """返回 (支持状态, 说明)"""
     if protocol is None:
         return "?", "服务器未返回协议号"
+    if protocol < 0:
+        return "⚠️ 未知", "服务器隐藏了协议号（返回 -1），用 --probe-login 实测实际协议"
     name = PROTOCOL_VERSION_NAMES.get(protocol)
     family = chunk_format_family(protocol)
     if any(lo <= protocol <= hi for lo, hi in _SUPPORTED_RANGES):
@@ -143,6 +158,7 @@ def probe_login_protocol(
     port: int,
     protocol: int,
     timeout: float = TIMEOUT,
+    handshake_host: str | None = None,
 ) -> str:
     """
     用**指定协议号**发起一次真实登录（只到 Login Start 之后的第一个响应），
@@ -160,7 +176,7 @@ def probe_login_protocol(
     try:
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.settimeout(timeout)
-            host_bytes = host.encode("utf-8")
+            host_bytes = (handshake_host or host).encode("utf-8")
 
             # Handshake: next_state = 2 (login)
             body = (
@@ -249,12 +265,21 @@ def describe_motd(description: object) -> str:
 def check(addr: str, probe_login: bool = False, protocol: int | None = None) -> bool:
     """检查单个地址，返回是否可抓取"""
     host, port = parse_address(addr)
+    resolved_host, resolved_port, srv_note, resolvable = resolve_minecraft_target(
+        host, port, explicit_port=has_explicit_port(addr)
+    )
     print(f"\n{'=' * 66}")
     print(f"  目标: {host}:{port}")
+    if srv_note:
+        print(f"  SRV   : {srv_note}")
     print(f"{'=' * 66}")
 
+    if not resolvable:
+        print(f"  ❌ 域名解析失败: {host} 没有 A/AAAA 记录，也没有 _minecraft._tcp SRV 记录")
+        return False
+
     try:
-        data = query_status(host, port)
+        data = query_status(resolved_host, resolved_port, handshake_host=host)
     except TimeoutError:
         print("  ❌ 连接超时（端口可能未开放或被防火墙拦截）")
         return False
@@ -290,7 +315,9 @@ def check(addr: str, probe_login: bool = False, protocol: int | None = None) -> 
         if target_proto is None:
             print("  登录探测  : 跳过（未知协议号，可用 --protocol 指定）")
         else:
-            result = probe_login_protocol(host, port, target_proto)
+            result = probe_login_protocol(
+                resolved_host, resolved_port, target_proto, handshake_host=host
+            )
             print(f"  登录探测  : 协议 {target_proto} -> {result}")
             if "要求加密" in result:
                 print("\n  → 该服为 online-mode=true，本代理无法处理。")

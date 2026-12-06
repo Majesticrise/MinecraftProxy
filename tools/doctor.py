@@ -7,6 +7,7 @@ MinecraftProxy 一键自检（--doctor）
 用法:
     python tools/doctor.py               # 基础检查（Python / 数据表 / 端口 / agent）
     python tools/doctor.py --smoke       # 追加 agent 链路冒烟（需 java 与已构建 jar）
+    python tools/doctor.py --target play.example.com   # 检查目标地址解析（A / SRV）
     python main.py --doctor              # 等价入口
 """
 
@@ -104,6 +105,27 @@ def check_agent() -> None:
                "按 agent/build.bat 开头的提示下载")
 
 
+def check_target(addr: str) -> None:
+    """检查目标地址解析：A/AAAA 可用，或只有 _minecraft._tcp SRV 记录"""
+    from core.dns_srv import resolve_minecraft_target
+
+    host, _, port_str = addr.rpartition(":") if addr.count(":") == 1 else (addr, "", "")
+    port = int(port_str) if port_str.isdigit() else 25565
+    explicit = bool(port_str.isdigit())
+    try:
+        resolved_host, resolved_port, note, ok = resolve_minecraft_target(host, port, explicit)
+    except Exception as exc:  # 解析器内部异常不应中断自检
+        record(WARN, f"目标解析失败：{addr}", str(exc))
+        return
+    if not ok:
+        record(FAIL, f"目标无法解析：{addr}",
+               "没有 A/AAAA，也没有 _minecraft._tcp SRV 记录；检查域名或用 host:port 直连")
+    elif note:
+        record(OK, f"目标 SRV 解析：{addr}", note)
+    else:
+        record(OK, f"目标解析：{addr}", f"实际连接 {resolved_host}:{resolved_port}")
+
+
 def check_ports() -> None:
     for port, usage in ((25565, "代理模式默认端口"), (25566, "镜像模式默认端口")):
         try:
@@ -142,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     safe_console()
     parser = argparse.ArgumentParser(description="MinecraftProxy 一键自检")
     parser.add_argument("--smoke", action="store_true", help="追加 agent 链路冒烟测试")
+    parser.add_argument("--target", default=None,
+                        help="检查目标地址解析（A 记录 / _minecraft._tcp SRV）")
     args = parser.parse_args(argv)
 
     print("\n=== MinecraftProxy 自检 ===\n")
@@ -151,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     check_java()
     check_javac()
     check_agent()
+    if args.target:
+        check_target(args.target)
     if args.smoke:
         check_smoke()
 

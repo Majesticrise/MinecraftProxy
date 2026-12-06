@@ -308,7 +308,7 @@ python main.py --target mc.example.com --debug
 |---|---|---|
 | `--local-host` | `127.0.0.1` | 本地监听地址 |
 | `--local-port` | `25565` | 本地监听端口 |
-| `--target` | 交互询问 | 目标服务器 `host[:port]`（镜像模式下不需要） |
+| `--target` | 交互询问 | 目标服务器 `host[:port]`（只写域名时自动查 `_minecraft._tcp` SRV；镜像模式下不需要） |
 | `--mirror-port` | 无 | 镜像模式：监听该端口接收 mc-mirror-agent 的明文帧 |
 | `--world-dir` | `./downloaded_world` | 世界输出目录 |
 | `--block-map` | 无 | 指定 `blocks.json` |
@@ -318,6 +318,16 @@ python main.py --target mc.example.com --debug
 | `--no-prompt` | 关 | 不交互提问（适合脚本） |
 | `--doctor` | 关 | 一键自检（环境 / 数据表 / 端口 / JDK / agent），检查完退出 |
 | `--version` | — | 显示版本号并退出 |
+
+> **只写域名也能连**：不带端口时，代理会先查 `_minecraft._tcp.<域名>` 的 SRV 记录，
+> 再连 SRV 指向的 `host:port`，与原版客户端一致。很多服务器（例如
+> `play.bubbo.top`）只有 SRV、没有 A 记录，直接写 `--target play.bubbo.top` 即可；
+> 启动日志会打印 `SRV 记录: play.bubbo.top → b3.bubbo.top:47357`。
+> 显式写了端口（`host:25565`）时不会查 SRV。
+> 如果仍看到 `[Errno 11001] getaddrinfo failed`：说明域名既没有 A/AAAA 也没有
+> `_minecraft._tcp` SRV 记录（域名拼错、服务器停服，或本机 UDP 53 被拦截）。
+> 先用 `python tools/doctor.py --target <域名>` 看解析结果，或改用
+> `--target <ip>:<port>` 直连。
 
 按 `Ctrl+C`（或发送 `SIGTERM`）即可优雅退出：程序会先停止接受新连接、
 等待所有正在写入的区块落盘（含 `fsync`），再生成 `level.dat`。
@@ -446,7 +456,7 @@ dist/MinecraftProxy/
 ```bash
 # 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
 # 2) 提交后打 tag（tag 必须与 __version__ 相同，否则 release job 直接失败）
-git tag v2.7.0 && git push origin v2.7.0
+git tag v2.7.1 && git push origin v2.7.1
 ```
 
 `fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
@@ -460,7 +470,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 22 个套件共 1324 条断言，全部通过：
+当前 23 个套件共 1357 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -471,7 +481,7 @@ python tests/audit.py              # 能力边界审计
 | `edge_test.py` | 34 | 直接调色板 / 光照（含前缀容错）/ 方块实体 NBT / 探测重试 / 分片边界 |
 | `usability_test.py` | 91 | 导出世界可用性（含区块顶层键 / 生物群系调色板类型 / level.dat 结构） |
 | `multiversion_test.py` | 144 | 1.8 / **1.9–1.12.2（跨 long 位打包 / 直接模式 / 包内方块实体 / 探测 / 完整会话含切维度）** / 1.16.5 / 1.17 / 1.18.2（含 Map Chunk Bulk） |
-| `version_dispatch_test.py` | 36 | 版本分派（家族 / 几何 / 维度 / 预检工具的支持区间判定） |
+| `version_dispatch_test.py` | 37 | 版本分派（家族 / 几何 / 维度 / 预检工具的支持区间判定） |
 | `robustness_test.py` | 85 | 负数 VarInt / 落盘 / 内存上限 / 网络 / 信号 / 客户端断开即结束 / 控制台编码兜底（GBK 降级、cp1252 切 UTF-8、run_tests 不崩） |
 | `realdata_test.py` | 56 | 真实抓包（ViaVersion 未翻译负载）/ 1.21.9 精确表 |
 | `biome_test.py` | 97 | **生物群系识别**（1.8 / 1.16 数字表 / 1.18+ 网络注册表 / 降采样 / 归一化） |
@@ -480,6 +490,7 @@ python tests/audit.py              # 能力边界审计
 | `extracapture_test.py` | 58 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
 | `blockentity_update_test.py` | 20 | **方块实体更新**（同坐标去重 / 缺 id 继承 / 空 NBT 忽略 / 已落盘区块读改写 / 会话收尾兜底 / 展示框 Facing 与 ItemRotation） |
 | `legacy112_test.py` | 251 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
+| `srv_test.py` | 32 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
 | `protosession_test.py` | 48 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |

@@ -26,6 +26,7 @@ if not getattr(sys, "frozen", False):
 
 # 以下导入必须在上面的 sys.path 设置之后（否则从其它 cwd 运行会找不到 core）
 from core import __version__  # noqa: E402
+from core.dns_srv import resolve_minecraft_target  # noqa: E402
 from core.logger import set_global_level, setup_logger  # noqa: E402
 from core.mirror import MirrorServer  # noqa: E402
 from core.proxy import MinecraftProxy  # noqa: E402
@@ -46,6 +47,13 @@ def parse_server_address(addr):
             raise ValueError(f"无效端口: {port_str}") from exc
         return host, port
     return addr, DEFAULT_PORT
+
+
+def has_explicit_port(addr):
+    """判断用户是否显式写了端口（"host:25565"）；显式端口时不查 SRV"""
+    if addr.startswith("["):  # [::1]:25565
+        return "]:" in addr
+    return ":" in addr and addr.rsplit(":", 1)[1].isdigit()
 
 
 def interactive_input(prompt, default="", required=True):
@@ -73,7 +81,8 @@ def build_parser():
     parser.add_argument(
         "--target",
         default=None,
-        help="目标服务器地址，格式: host[:port] (例如: mc.example.com:25565)",
+        help="目标服务器地址，格式: host[:port] (例如: mc.example.com:25565)；"
+             "只写域名时会自动查询 _minecraft._tcp SRV 记录（与原版客户端一致）",
     )
     parser.add_argument(
         "--world-dir",
@@ -300,6 +309,19 @@ async def run(argv=None):
         logger.error(f"服务器地址解析失败: {exc}")
         return 2
 
+    resolved_host, resolved_port, srv_note, resolvable = resolve_minecraft_target(
+        target_host, target_port, explicit_port=has_explicit_port(target_addr)
+    )
+    if not resolvable:
+        logger.error(
+            f"域名解析失败: {target_host} —— 没有 A/AAAA 记录，也未找到 "
+            f"_minecraft._tcp.{target_host} 的 SRV 记录；"
+            "请检查域名拼写，或用 --target <ip>:<port> 直连"
+        )
+        return 2
+    if srv_note:
+        logger.info(f"已按 SRV 记录解析目标: {srv_note}")
+
     if args.debug:
         set_global_level(logging.DEBUG)
         logger.info("已启用调试日志")
@@ -313,12 +335,14 @@ async def run(argv=None):
     logger.info(f"世界目录: {world_path.absolute()}")
     logger.info(f"代理监听: {local_host}:{local_port}")
     logger.info(f"目标服务器: {target_addr}")
+    if (resolved_host, resolved_port) != (target_host, target_port):
+        logger.info(f"实际连接: {resolved_host}:{resolved_port}")
 
     proxy = MinecraftProxy(
         local_host=local_host,
         local_port=local_port,
-        target_host=target_host,
-        target_port=target_port,
+        target_host=resolved_host,
+        target_port=resolved_port,
         target_addr_display=target_addr,
         world_dir=args.world_dir,
         debug=args.debug,

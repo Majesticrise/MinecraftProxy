@@ -118,6 +118,13 @@ class ClientSession:
             _enable_tcp_nodelay(self.server_writer)
             logger.info("已连接到目标服务器")
             return True
+        except socket.gaierror as exc:
+            logger.error(
+                f"域名解析失败（getaddrinfo）: {self.target_host} —— {exc}；"
+                "若该服只有 SRV 记录，请确认启动日志里的 SRV 解析结果，"
+                "或用 --target <ip>:<port> 直连"
+            )
+            return False
         except Exception as exc:
             logger.error(f"连接目标服务器失败: {exc}")
             return False
