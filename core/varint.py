@@ -9,6 +9,10 @@ from .logger import setup_logger
 
 logger = setup_logger(__name__)
 
+# 单个压缩帧解压后的上限（原版区块帧最大约 2 MiB；8 MiB 足够宽松，
+# 同时挡住「几 KiB 解压成几十 MiB」的压缩炸弹）
+MAX_DECOMPRESSED_SIZE = 8 * 1024 * 1024
+
 
 class VarInt:
     """VarInt 编码/解码工具类"""
@@ -153,8 +157,15 @@ def read_packet(buffer: bytes | bytearray, offset: int = 0, compression_threshol
             payload = bytes(payload)
 
         if packet_id > 0xFF or packet_id < 0:
-            logger.debug(f"packet_id={packet_id} 异常，尝试压缩解析")
-            return _read_compressed_packet(buffer, offset, len_bytes, total_len, packet_end)
+            # 阈值未知时，压缩帧会被误读成「包 ID 巨大」的普通帧。这里只接受
+            # 解压成功、且长度与 data_len 吻合的候选，避免把合法的大 ID 帧
+            # （例如未来版本 >255 的包）误当压缩帧跳过。
+            fallback = _read_compressed_packet(
+                buffer, offset, len_bytes, total_len, packet_end)
+            if fallback[0] >= 0:
+                logger.debug(f"packet_id={packet_id} 异常，按压缩帧解析成功")
+                return fallback
+            logger.debug(f"packet_id={packet_id} 异常，且压缩解析失败，按原样返回")
 
         return packet_id, payload, frame_len
 
@@ -200,9 +211,21 @@ def _read_compressed_packet(
         # 外层帧长度界定（packet_end），**不能**用 data_len 去比较缓冲区。
         compressed_data = bytes(buffer[data_start:packet_end])
         try:
-            decompressed = zlib.decompress(compressed_data)
+            # 有界解压：5 KiB 的恶意帧可以解压成数 MiB，必须设上限；
+            # 超过上限时 unconsumed_tail 非空，按不可解析帧处理（仍原样转发）。
+            engine = zlib.decompressobj()
+            decompressed = engine.decompress(compressed_data, MAX_DECOMPRESSED_SIZE)
+            if engine.unconsumed_tail:
+                logger.debug(
+                    f"压缩帧解压超过上限 {MAX_DECOMPRESSED_SIZE} 字节，拒绝解析")
+                return -2, b'', frame_len
         except zlib.error as e:
             logger.debug(f"zlib 解压失败: {e}, data_len={data_len}")
+            return -2, b'', frame_len
+        if data_len > 0 and len(decompressed) != data_len:
+            # data_len 是「解压后」长度，不一致说明帧已损坏或不是压缩帧
+            logger.debug(
+                f"压缩帧长度不符: 声明 {data_len}，实际 {len(decompressed)}")
             return -2, b'', frame_len
         try:
             packet_id, id_bytes = VarInt.read(decompressed, 0)

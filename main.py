@@ -38,7 +38,28 @@ DEFAULT_PORT = 25565
 
 
 def parse_server_address(addr):
-    """解析 "host" 或 "host:port"，返回 (host, port)；端口默认 25565。"""
+    """解析 "host" / "host:port" / "[v6]:port" / 裸 IPv6，返回 (host, port)。
+
+    裸 IPv6（如 "::1"）不能按冒号拆分——旧实现会把它拆成 (":", 1)。
+    """
+    addr = addr.strip()
+    if addr.startswith("["):
+        end = addr.find("]")
+        if end == -1:
+            raise ValueError(f"无效地址（缺少 ]）: {addr}")
+        host = addr[1:end]
+        rest = addr[end + 1:]
+        if not rest:
+            return host, DEFAULT_PORT
+        if not rest.startswith(":"):
+            raise ValueError(f"无效地址: {addr}")
+        port_str = rest[1:]
+        try:
+            return host, int(port_str)
+        except ValueError as exc:
+            raise ValueError(f"无效端口: {port_str}") from exc
+    if addr.count(":") > 1:
+        return addr, DEFAULT_PORT      # 裸 IPv6，无端口
     if ":" in addr:
         host, port_str = addr.rsplit(":", 1)
         try:
@@ -51,9 +72,10 @@ def parse_server_address(addr):
 
 def has_explicit_port(addr):
     """判断用户是否显式写了端口（"host:25565"）；显式端口时不查 SRV"""
+    addr = addr.strip()
     if addr.startswith("["):  # [::1]:25565
         return "]:" in addr
-    return ":" in addr and addr.rsplit(":", 1)[1].isdigit()
+    return addr.count(":") == 1 and addr.rsplit(":", 1)[1].isdigit()
 
 
 def interactive_input(prompt, default="", required=True):

@@ -1037,17 +1037,15 @@ class PacketIdResolver:
         """
         合并运行时生成的精确 ID 表（protocol.json 提取）。
 
-        仅当该版本没有内置表时调用（内置表逐项核对过，优先级更高）。
+        内置表逐项核对过、优先级更高，**已有表键不覆盖**；但内置表通常只覆盖
+        LOGIN/PLAY，缺 CONFIGURATION（1.20.2+ 的 Registry Data 就在这里），
+        因此这里按「补缺」合并，而不是有内置表就整体跳过。
         合并后 `has_exact_table` 为真，包识别优先走精确匹配。
         """
-        if self.table:
-            return
         for key, entries in tables.items():
-            if not entries:
+            if not entries or key in self.table:
                 continue
-            merged = dict(self.table.get(key, {}))
-            merged.update(entries)
-            self.table[key] = merged
+            self.table[key] = dict(entries)
         self._by_name = {
             key: {pid: name for name, pid in ids.items()}
             for key, ids in self.table.items()

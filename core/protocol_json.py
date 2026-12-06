@@ -195,6 +195,8 @@ _PRISMARINE_ALIASES: dict[str, str] = {
     "entity_destroy": "Entity Destroy",
     "destroy_entities": "Entity Destroy",
     "entity_teleport": "Entity Teleport",
+    # 1.21.9+ 新增：实体移动增量（与 teleport 的线格式不同，单独处理器）
+    "sync_entity_position": "Sync Entity Position",
     "entity_metadata": "Entity Metadata",
     "entity_equipment": "Entity Equipment",
     # 地图 / 玩家操作
@@ -220,6 +222,15 @@ _PRISMARINE_ALIASES: dict[str, str] = {
 }
 
 
+# 方向相关的包名改写：同一个 prismarine 名字在两个方向的线格式不同。
+# clientbound 的 position 是 Synchronize Player Position（1.20.5+ 以 teleportId
+# 开头、坐标之后还有增量与 flags），serverbound 的 position 才是 3×double 开头，
+# 两者不能用同一个处理器，否则 player_pos 会读成垃圾值。
+_DIRECTION_ALIASES: dict[tuple[str, str], dict[str, str]] = {
+    ("play", "toClient"): {"Position": "Synchronize Player Position"},
+}
+
+
 def extract_packet_tables(
     proto_json: dict[str, Any],
 ) -> dict[str, dict[str, int]]:
@@ -227,11 +238,17 @@ def extract_packet_tables(
     从 protocol.json 提取「表键 -> {本项目包名: ID}」。
 
     表键与 packet_ids.table_key 的四个组合一致：
-    LOGIN_CLIENTBOUND / LOGIN_SERVERBOUND / PLAY_CLIENTBOUND / PLAY_SERVERBOUND
-    （CONFIGURATION 阶段的包不影响本代理状态机，不提取）
+    LOGIN_* / CONFIGURATION_* / PLAY_*。
+
+    CONFIGURATION 阶段必须提取：1.20.2+ 的生物群系与维度类型只通过配置阶段的
+    `Registry Data` 下发，漏掉它会让生物群系退化成 plains、维度高度丢失。
     """
     tables: dict[str, dict[str, int]] = {}
-    for state, state_key in (("login", "LOGIN"), ("play", "PLAY")):
+    for state, state_key in (
+        ("login", "LOGIN"),
+        ("configuration", "CONFIGURATION"),
+        ("play", "PLAY"),
+    ):
         for direction, dir_key in (("toClient", "CLIENTBOUND"), ("toServer", "SERVERBOUND")):
             section = proto_json.get(state, {}).get(direction, {})
             mappings = _packet_mappings(section)
@@ -243,6 +260,10 @@ def extract_packet_tables(
                 # 同名映射到不同 ID 时保留较小 ID（重命名期同名包不可信，探测兜底）
                 if name not in table or packet_id < table[name]:
                     table[name] = packet_id
+            direction_alias = _DIRECTION_ALIASES.get((state, direction))
+            if direction_alias:
+                table = {direction_alias.get(name, name): pid
+                         for name, pid in table.items()}
             tables[f"{state_key}_{dir_key}"] = table
     return tables
 
@@ -537,6 +558,25 @@ class PacketTypeEvaluator:
             return [buf.read_varint() for _ in range(3)]
         if name == "uuid":
             return buf.read_uuid()
+        # 774 起 protocol.json 把 UUID 写成大写原生类型
+        if name == "UUID":
+            return buf.read_uuid()
+        # 位置增量 flags 等位标志：线上是 VarInt 位掩码，我们只用于跳过
+        if name == "bitflags":
+            return buf.read_varint()
+        # 注册表条目引用（1.21.9+）：VarInt 注册表 ID，0 表示内联条目
+        if name == "registryEntryHolder":
+            holder_id = buf.read_varint()
+            if holder_id == 0:
+                buf.read_varint()   # 内联条目的注册表 ID
+                return self._read_native(buf, "anonymousNbt")
+            return holder_id
+        if name == "registryEntryHolderSet":
+            count = buf.read_varint()
+            if count < 0 or count > 65536:
+                raise ProtocolTypeError(f"registryEntryHolderSet 数量非法: {count}")
+            return [self._read_native(buf, "registryEntryHolder")
+                    for _ in range(count)]
         if name == "position":
             return buf.read_position()
         raise ProtocolTypeError(f"不支持的原生类型: {name}")
@@ -546,7 +586,8 @@ _NATIVE_NAMES = {
     "varint", "varlong", "optvarint", "bool", "u8", "i8", "u16", "i16",
     "u32", "i32", "u64", "i64", "f32", "f64", "string", "pstring",
     "anonymousNbt", "anonOptionalNbt", "optionalNbt", "restBuffer",
-    "lpVec3", "uuid", "position", "void",
+    "lpVec3", "uuid", "UUID", "position", "void",
+    "bitflags", "registryEntryHolder", "registryEntryHolderSet",
 }
 
 

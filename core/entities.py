@@ -61,26 +61,37 @@ class EntityTracker:
     def __init__(self) -> None:
         # eid -> (dimension, EntityRecord)
         self._entities: dict[int, tuple[str, EntityRecord]] = {}
+        # 当前维度属于「本会话」：代理支持多客户端并发，不能用进程级全局，
+        # 否则一个会话切维度会把另一个会话的实体写进错误目录
+        self.dimension: str = "minecraft:overworld"
+
+    def set_dimension(self, name: str) -> None:
+        """维度切换（由 protocol 侧在 Join Game / Respawn 时调用）"""
+        self.dimension = name
 
     @property
     def count(self) -> int:
         return len(self._entities)
 
     # ------------------------------------------------------------------ 包解析
-    def on_spawn_entity(self, payload: bytes, entity_names: dict[int, str]) -> bool:
+    def on_spawn_entity(self, payload: bytes, entity_names: dict[int, str],
+                        protocol_version: int | None = None) -> bool:
         """
-        Spawn Entity（1.13+）。两种线格式都试（以「精确消费全部字节」为准，
-        与区块包的自适应同思路）：
-          * 1.13 ~ 1.21.1：VarInt eid, UUID(16), VarInt type, 3×Double,
-            UByte pitch/yaw/headYaw, VarInt data, 3×Short 速度
-          * 1.21.2+（实测 1.21.10）：删掉了 data 与速度字段
+        Spawn Entity（1.13+）。三种线格式都试（以「精确消费全部字节」为准）：
+
+          * 1.13 ~ 1.21.1：eid, UUID, type, 3×f64, pitch/yaw/headYaw(i8),
+            objectData(varint), velocity(3×i16)
+          * 1.21.2 ~ 1.21.10：删掉 objectData 与速度字段
+          * 1.21.11+（774）：速度改为 lpVec3 且移到角度之前
         """
-        if self._try_spawn(payload, entity_names, legacy=True):
-            return True
-        return self._try_spawn(payload, entity_names, legacy=False)
+        variants = ["legacy_data", "compact", "velocity_first"]
+        if protocol_version is not None and protocol_version >= 774:
+            variants = ["velocity_first", "legacy_data", "compact"]
+        return any(self._try_spawn(payload, entity_names, variant)
+                   for variant in variants)
 
     def _try_spawn(self, payload: bytes, entity_names: dict[int, str],
-                   legacy: bool) -> bool:
+                   variant: str) -> bool:
         try:
             buf = PacketBuffer(payload)
             eid = buf.read_varint()
@@ -89,20 +100,33 @@ class EntityTracker:
             x = buf.read_double()
             y = buf.read_double()
             z = buf.read_double()
-            pitch = buf.read_ubyte()
-            yaw = buf.read_ubyte()
-            if legacy:
+            if variant == "velocity_first":
+                # 1.21.11+：velocity(lpVec3) 在角度之前
+                buf.read_varint()
+                buf.read_varint()
+                buf.read_varint()
+                pitch = buf.read_byte()
+                yaw = buf.read_byte()
+                buf.read_byte()    # 头部朝向
+                buf.read_varint()  # objectData
+            elif variant == "legacy_data":
+                pitch = buf.read_ubyte()
+                yaw = buf.read_ubyte()
                 buf.read_ubyte()   # 头部朝向
                 buf.read_varint()  # 附加数据
                 buf.read_short()   # 速度
                 buf.read_short()
                 buf.read_short()
+            else:                  # compact（1.21.2 ~ 1.21.10）
+                pitch = buf.read_ubyte()
+                yaw = buf.read_ubyte()
             if not buf.at_end():
                 return False
             type_name = entity_names.get(type_id)
             if not type_name:
                 return False  # 没有类型表就不写（写错实体比不写更糟）
-            self._remember(eid, type_name, uid, x, y, z, yaw, pitch)
+            self._remember(eid, type_name, uid, x, y, z,
+                           yaw & 0xFF, pitch & 0xFF)
             return True
         except Exception:
             return False
@@ -140,7 +164,39 @@ class EntityTracker:
 
     def on_entity_teleport(self, payload: bytes,
                            protocol_version: int | None) -> bool:
-        """Entity Teleport：VarInt eid, Double x/y/z, UByte yaw/pitch, [Bool onGround]"""
+        """Entity Teleport：1.21.11+ 与旧版线格式不同，按版本选择解析器。"""
+        if (protocol_version is not None and protocol_version >= 774
+                and self._try_teleport_774(payload)):
+            return True
+        return self._try_teleport_legacy(payload, protocol_version)
+
+    def _try_teleport_774(self, payload: bytes) -> bool:
+        """1.21.11+：eid, x/y/z(f64), dx/dy/dz(f64), yaw/pitch(f32),
+        flags(varint), onGround(bool)"""
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            x = buf.read_double()
+            y = buf.read_double()
+            z = buf.read_double()
+            for _ in range(3):
+                buf.read_double()      # dx / dy / dz（相对量，暂不使用）
+            yaw = buf.read_float()
+            pitch = buf.read_float()
+            buf.read_varint()          # flags（PositionUpdateRelatives）
+            buf.read_bool()            # onGround
+            if not buf.at_end():
+                return False
+            self._update_position(eid, x, y, z,
+                                  int(round(yaw)) & 0xFF,
+                                  int(round(pitch)) & 0xFF)
+            return True
+        except Exception:
+            return False
+
+    def _try_teleport_legacy(self, payload: bytes,
+                             protocol_version: int | None) -> bool:
+        """1.13 ~ 1.21.10：eid, 3×f64, yaw/pitch(i8), [onGround]"""
         try:
             buf = PacketBuffer(payload)
             eid = buf.read_varint()
@@ -157,15 +213,46 @@ class EntityTracker:
                         return False
                 else:
                     return False
-            entry = self._entities.get(eid)
-            if entry is not None:
-                dimension, record = entry
-                record.x, record.y, record.z = x, y, z
-                record.yaw, record.pitch = yaw, pitch
-                self._entities[eid] = (dimension, record)
+            self._update_position(eid, x, y, z, yaw, pitch)
             return True
         except Exception:
             return False
+
+    def on_sync_entity_position(self, payload: bytes,
+                                protocol_version: int | None = None) -> bool:
+        """1.21.9+ Sync Entity Position：eid, x/y/z(f64), dx/dy/dz(f64),
+        yaw/pitch(f32), onGround(bool)。与 teleport 的 flags 不同，单独解析。"""
+        if protocol_version is not None and protocol_version < 774:
+            return False
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            x = buf.read_double()
+            y = buf.read_double()
+            z = buf.read_double()
+            for _ in range(3):
+                buf.read_double()      # dx / dy / dz（相对量，暂不使用）
+            yaw = buf.read_float()
+            pitch = buf.read_float()
+            buf.read_bool()            # onGround
+            if not buf.at_end():
+                return False
+            self._update_position(eid, x, y, z,
+                                  int(round(yaw)) & 0xFF,
+                                  int(round(pitch)) & 0xFF)
+            return True
+        except Exception:
+            return False
+
+    def _update_position(self, eid: int, x: float, y: float, z: float,
+                         yaw: float, pitch: float) -> None:
+        entry = self._entities.get(eid)
+        if entry is None:
+            return
+        dimension, record = entry
+        record.x, record.y, record.z = x, y, z
+        record.yaw, record.pitch = yaw, pitch
+        self._entities[eid] = (dimension, record)
 
     def on_entity_equipment(self, payload: bytes, item_names: dict[int, str],
                             evaluator: Any = None) -> bool:
@@ -403,7 +490,7 @@ class EntityTracker:
         if len(self._entities) >= MAX_ENTITIES and eid not in self._entities:
             oldest = next(iter(self._entities))
             self._entities.pop(oldest, None)
-        dim = dimension if dimension is not None else _current_dimension[0]
+        dim = dimension if dimension is not None else self.dimension
         self._entities[eid] = (dim, EntityRecord(
             type_name, uid, x, y, z, yaw, pitch))
 
@@ -448,12 +535,8 @@ class EntityTracker:
         return total
 
 
-# 当前维度由 protocol 侧在维度切换时更新（简单线程内全局，单会话单线程足够）
-_current_dimension: list[str] = ["minecraft:overworld"]
-
-
-def set_current_dimension(name: str) -> None:
-    _current_dimension[0] = name
+# 当前维度由 protocol 侧在维度切换时更新（每个 EntityTracker 实例各自持有，
+# 多会话并发互不影响；见 EntityTracker.set_dimension）
 
 
 def _skip_legacy_metadata(buf: PacketBuffer) -> bool:

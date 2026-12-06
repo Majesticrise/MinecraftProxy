@@ -1800,7 +1800,41 @@ def _build_legacy_biome_container(
     names = [biome_registry.name_for(bid) for bid in raw]
     if normalize:
         names = [normalize_biome_name(n) for n in names]
-    return {"palette": nbt.List(nbt.TAG_STRING, [nbt.String(n) for n in names])}
+
+    # Anvil 的 biomes 是「palette + data」结构：palette 去重，data 是 6 位
+    # 索引的 LongArray。只写 palette 不写 data 会让所有格子塌缩成 palette[0]。
+    palette: list[str] = []
+    indices: list[int] = []
+    for name in names:
+        if name not in palette:
+            palette.append(name)
+        indices.append(palette.index(name))
+    container: dict[str, Any] = {
+        "palette": nbt.List(nbt.TAG_STRING, [nbt.String(n) for n in palette])}
+    if len(palette) > 1:
+        container["data"] = _pack_biomes_6bit(indices)
+    return container
+
+
+def _pack_biomes_6bit(values: list[int]) -> nbt.LongArray:
+    """把 64 个生物群系调色板索引按 6 位打包成 LongArray（跨 long 边界拆分）。"""
+    mask64 = 0xFFFFFFFFFFFFFFFF
+    longs = [0]
+    bit_pos = 0
+    for value in values:
+        index = bit_pos >> 6
+        offset = bit_pos & 63
+        while len(longs) <= index + 1:
+            longs.append(0)
+        longs[index] |= (value & 0x3F) << offset
+        if offset + 6 > 64:
+            longs[index + 1] |= (value & 0x3F) >> (64 - offset)
+        bit_pos += 6
+    needed = (bit_pos + 63) >> 6
+    longs = longs[:needed]
+    while len(longs) < needed:
+        longs.append(0)
+    return nbt.LongArray([_to_signed_long(v & mask64) for v in longs])
 
 
 def build_chunk_nbt(
@@ -1825,6 +1859,18 @@ def build_chunk_nbt(
                           （输出 DataVersion ≤ 2975 时为 True）。
     """
     base_y = chunk.min_section_y if min_section_y is None else min_section_y
+    # 节 Y 写进 NBT Byte，必须落在 [-128, 127]；异常值（如 10 起 16 节）会让
+    # Byte(129) 抛 struct.error 并把整个区块静默丢弃
+    section_total = len(chunk.sections)
+    if not -128 <= base_y <= 127:
+        clamped = max(-128, min(127, base_y))
+        logger.warning(f"最低节 Y={base_y} 超出 NBT Byte 范围，已钳制为 {clamped}")
+        base_y = clamped
+    if section_total and base_y + section_total - 1 > 127:
+        shifted = max(-128, 127 - section_total + 1)
+        logger.warning(
+            f"节列表超出 Y=127（base={base_y}, 共 {section_total} 节），下移到 {shifted}")
+        base_y = shifted
 
     air_palette = nbt.List(nbt.TAG_COMPOUND,
                            [nbt.compound({"Name": nbt.String("minecraft:air")})])

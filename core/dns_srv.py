@@ -112,26 +112,37 @@ def parse_response(data: bytes, txid: int | None = None) -> list[SRVRecord]:
         return []
 
     offset = 12
-    for _ in range(qdcount):
-        _name, offset = _read_name(data, offset)
-        offset += 4  # QTYPE + QCLASS
+    try:
+        for _ in range(qdcount):
+            _name, offset = _read_name(data, offset)
+            offset += 4  # QTYPE + QCLASS
+    except (ValueError, IndexError) as exc:
+        logger.debug(f"DNS question 段畸形: {exc}")
+        return []
 
     records: list[SRVRecord] = []
     for _ in range(ancount):
-        _name, offset = _read_name(data, offset)
-        if offset + 10 > len(data):
-            break
-        rtype, rclass, _ttl, rdlength = struct.unpack(">HHIH", data[offset: offset + 10])
-        offset += 10
-        rdata_offset = offset
-        offset += rdlength
-        if rtype != DNS_TYPE_SRV or rclass != DNS_CLASS_IN or rdlength < 7:
+        try:
+            _name, offset = _read_name(data, offset)
+            if offset + 10 > len(data):
+                break
+            rtype, rclass, _ttl, rdlength = struct.unpack(
+                ">HHIH", data[offset: offset + 10])
+            offset += 10
+            rdata_offset = offset
+            offset += rdlength
+            if rtype != DNS_TYPE_SRV or rclass != DNS_CLASS_IN or rdlength < 7:
+                continue
+            priority, weight, port = struct.unpack(
+                ">HHH", data[rdata_offset: rdata_offset + 6])
+            target, _ = _read_name(data, rdata_offset + 6)
+            if target in ("", "."):
+                continue  # RFC 2782：目标为 "." 表示服务不可用
+            records.append(SRVRecord(priority, weight, port, target))
+        except (struct.error, ValueError, IndexError) as exc:
+            # 单条记录畸形（RDATA 越界/压缩指针成环）只跳过它，不炸整个解析
+            logger.debug(f"跳过畸形 DNS 记录: {exc}")
             continue
-        priority, weight, port = struct.unpack(">HHH", data[rdata_offset: rdata_offset + 6])
-        target, _ = _read_name(data, rdata_offset + 6)
-        if target in ("", "."):
-            continue  # RFC 2782：目标为 "." 表示服务不可用
-        records.append(SRVRecord(priority, weight, port, target))
     return records
 
 

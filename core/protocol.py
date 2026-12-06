@@ -13,6 +13,7 @@ Minecraft 协议解析模块（版本自适应）
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -43,7 +44,7 @@ from .chunk_format import (
 from .containers import parse_set_slot, parse_window_items
 from .data_tables import load_name_map
 from .datatypes import PacketBuffer, write_string, write_varint
-from .entities import EntityTracker, set_current_dimension
+from .entities import EntityTracker
 from .logger import setup_logger
 from .maps import MapCollector
 from .packet_ids import (
@@ -610,7 +611,7 @@ class ProtocolParser:
         """PLAY 状态的 Login 包（Join Game）"""
         self.is_joined = True
         self._try_parse_dimension(payload)
-        set_current_dimension(self.dimension_name)
+        self.entity_tracker.set_dimension(self.dimension_name)
         logger.info(f"进入 PLAY 状态 (维度: {self.dimension_name})")
 
     _on_login_play = _on_login
@@ -938,7 +939,7 @@ class ProtocolParser:
             self.section_count, self.min_section_y = sections_for_protocol(
                 self.protocol_version, dimension_name
             )
-            set_current_dimension(dimension_name)
+            self.entity_tracker.set_dimension(dimension_name)
             logger.info(f"切换维度: {dimension_name} ({self.section_count} 节)")
         except Exception:
             pass
@@ -1152,21 +1153,24 @@ class ProtocolParser:
 
     def _on_spawn_entity(self, payload: bytes) -> None:
         """Spawn Entity（1.13+ 精确表名）；旧版家族由 Spawn Mob/Object 分派"""
-        self.entity_tracker.on_spawn_entity(payload, self._entity_table())
+        self.entity_tracker.on_spawn_entity(
+            payload, self._entity_table(), self.protocol_version)
 
     def _on_spawn_mob(self, payload: bytes) -> None:
         """Spawn Mob（1.8 ~ 1.12.2）：旧版家族走旧格式解析"""
         if self.chunk_family in ("legacy", "mid"):
             self.entity_tracker.on_spawn_mob_legacy(payload, self._entity_table())
         else:
-            self.entity_tracker.on_spawn_entity(payload, self._entity_table())
+            self.entity_tracker.on_spawn_entity(
+                payload, self._entity_table(), self.protocol_version)
 
     def _on_spawn_object(self, payload: bytes) -> None:
         """Spawn Object（1.8 ~ 1.12.2）：旧版家族走旧格式解析"""
         if self.chunk_family in ("legacy", "mid"):
             self.entity_tracker.on_spawn_object_legacy(payload, self._entity_table())
         else:
-            self.entity_tracker.on_spawn_entity(payload, self._entity_table())
+            self.entity_tracker.on_spawn_entity(
+                payload, self._entity_table(), self.protocol_version)
 
     def _on_spawn_player(self, payload: bytes) -> None:
         if self.chunk_family in ("legacy", "mid"):
@@ -1179,6 +1183,10 @@ class ProtocolParser:
 
     def _on_entity_teleport(self, payload: bytes) -> None:
         self.entity_tracker.on_entity_teleport(payload, self.protocol_version)
+
+    def _on_sync_entity_position(self, payload: bytes) -> None:
+        """1.21.9+ 实体移动增量（与 teleport 线格式不同）"""
+        self.entity_tracker.on_sync_entity_position(payload, self.protocol_version)
 
     def _on_entity_equipment(self, payload: bytes) -> None:
         """Entity Equipment：怪物装备 / 生物手持物"""
@@ -1196,9 +1204,11 @@ class ProtocolParser:
 
     def _on_position(self, payload: bytes) -> None:
         """
-        玩家位置：clientbound 的 Position / Synchronize Player Position
-        与 serverbound 的 Position / Position Look / Set Player Position 等
-        载荷都以 3 个 Double 开头，一个处理器通吃。
+        serverbound 的 Position / Position Look / Set Player Position 等：
+        载荷都以 3 个 Double 开头。
+
+        clientbound 的 Position 在 1.20.5+ 是 Synchronize Player Position
+        （teleportId 开头），由 `_on_synchronize_player_position` 处理。
         """
         try:
             buf = PacketBuffer(payload)
@@ -1209,7 +1219,35 @@ class ProtocolParser:
     _on_position_look = _on_position
     _on_set_player_position = _on_position
     _on_set_player_position_and_rotation = _on_position
-    _on_synchronize_player_position = _on_position
+
+    def _on_synchronize_player_position(self, payload: bytes) -> None:
+        """
+        clientbound 的 Synchronize Player Position。
+
+        1.20.5+：VarInt teleportId + 3×Double；
+        更早（1.8 ~ 1.20.4）：直接 3×Double。
+        用坐标合理性区分：有限且 |x|,|z| ≤ 3e7（世界边界）。
+        """
+        try:
+            buf = PacketBuffer(payload)
+            pos: tuple[float, float, float] | None = None
+            try:
+                buf.read_varint()      # teleportId
+                pos = (buf.read_double(), buf.read_double(), buf.read_double())
+            except Exception:
+                pos = None
+            if pos is None or not self._plausible_position(pos):
+                buf = PacketBuffer(payload)
+                pos = (buf.read_double(), buf.read_double(), buf.read_double())
+            if self._plausible_position(pos):
+                self.player_pos = pos
+        except Exception:
+            pass
+
+    @staticmethod
+    def _plausible_position(pos: tuple[float, float, float]) -> bool:
+        return (all(math.isfinite(v) for v in pos)
+                and abs(pos[0]) <= 3.0e7 and abs(pos[2]) <= 3.0e7)
 
     async def finalize_captures(self, world_dir: str, extractor) -> None:
         """
@@ -1232,8 +1270,11 @@ class ProtocolParser:
         if self.pending_block_entities and extractor is not None:
             await self._flush_pending_block_entities(extractor)
         if self.player_pos is not None:
+            # 负坐标必须 floor（int(-0.9) == 0 会让出生点偏一格）
             extractor.spawn = (
-                int(self.player_pos[0]), int(self.player_pos[1]), int(self.player_pos[2]))
+                math.floor(self.player_pos[0]),
+                math.floor(self.player_pos[1]),
+                math.floor(self.player_pos[2]))
 
         # 模组方块 / 注册表未收录 ID 汇总告警（只在会话结束时提示一次，避免刷屏）
         try:
@@ -1262,7 +1303,8 @@ class ProtocolParser:
     # ------------------------------------------------------------ 区块输出
     def _emit_chunk(self, parsed: ParsedChunk) -> None:
         key = (self.dimension_name, parsed.x, parsed.z)
-        pending = self.pending_block_entities.pop(key, [])
+        # 先 peek 不 pop：构建失败时更新必须保留，交给收尾补写
+        pending = self.pending_block_entities.get(key, [])
         block_entities = _merge_block_entities(
             list(parsed.block_entities), pending, parsed.x, parsed.z)
 
@@ -1280,6 +1322,9 @@ class ProtocolParser:
         except Exception as exc:
             logger.warning(f"构建区块 ({parsed.x}, {parsed.z}) NBT 失败: {exc}")
             return
+        if pending:
+            # 构建成功后才消费：失败路径下这些更新仍会由 finalize 兜底补写
+            self.pending_block_entities.pop(key, None)
 
         chunk = ChunkData(
             x=parsed.x,

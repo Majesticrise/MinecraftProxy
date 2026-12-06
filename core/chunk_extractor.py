@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import struct
 import time
 import zlib
@@ -66,6 +67,9 @@ def _get_global_lock() -> asyncio.Lock:
     return _GLOBAL_REGION_LOCK
 
 
+_UNSAFE_DIR_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+
+
 def dimension_dir_name(dimension: Any) -> str:
     """
     把维度标识转换为目录名。
@@ -74,12 +78,16 @@ def dimension_dir_name(dimension: Any) -> str:
       * 维度名（"minecraft:the_nether"）
       * 已知维度 ID（-1 / 0 / 1）
       * 未知维度 ID（任意整数）-> "dimension_<id>"
+
+    未知维度名会做白名单化（只保留字母/数字/下划线/点/连字符），防止
+    `overworld\\..\\..\\escaped` 这类名字把文件写到世界目录之外。
     """
     if isinstance(dimension, str):
         if dimension in KNOWN_DIMENSION_DIRS:
             return KNOWN_DIMENSION_DIRS[dimension]
-        # 未知命名空间：用合法目录名保存
-        safe = dimension.replace(":", "_").replace("/", "_")
+        safe = _UNSAFE_DIR_CHARS.sub("_", dimension.replace(":", "_"))
+        if not safe or safe in (".", "..") or ".." in safe:
+            safe = "unknown"
         return f"dimension_{safe}"
     if dimension == -1:
         return "DIM-1"
@@ -134,7 +142,13 @@ class AnvilWriter:
 
     # ------------------------------------------------------------------ 路径
     def _get_region_dir(self, dimension: Any, subdir: str = "region") -> Path:
-        return self.world_dir / dimension_dir_name(dimension) / subdir
+        path = self.world_dir / dimension_dir_name(dimension) / subdir
+        # 兜底：解析后必须仍在世界目录内，否则回退到安全目录
+        try:
+            path.resolve().relative_to(self.world_dir.resolve())
+        except ValueError:
+            path = self.world_dir / "dimension_unknown" / subdir
+        return path
 
     def _get_region_path(self, chunk_x: int, chunk_z: int, dimension: Any,
                          subdir: str = "region") -> Path:
@@ -152,9 +166,11 @@ class AnvilWriter:
         region_file = self._get_region_path(chunk_x, chunk_z, dimension, subdir)
         index = (chunk_x & 31) + (chunk_z & 31) * 32
         async with self.lock:
-            return await asyncio.to_thread(self._read_chunk_sync, region_file, index)
+            return await asyncio.to_thread(
+                self._read_chunk_sync, region_file, index, chunk_x, chunk_z)
 
-    def _read_chunk_sync(self, region_file: Path, index: int) -> bytes | None:
+    def _read_chunk_sync(self, region_file: Path, index: int,
+                         chunk_x: int, chunk_z: int) -> bytes | None:
         try:
             if not region_file.exists():
                 return None
@@ -170,6 +186,14 @@ class AnvilWriter:
                 length = struct.unpack(">I", fh.read(4))[0]
                 ctype = fh.read(1)[0]
                 data = fh.read(max(0, length - 1))
+            if ctype >= 128:
+                # 外置区块：数据在同目录的 c.<x>.<z>.mcc（无额外头）
+                base_type = ctype - 128
+                external = region_file.with_name(f"c.{chunk_x}.{chunk_z}.mcc")
+                if not external.exists():
+                    return None
+                data = external.read_bytes()
+                ctype = base_type
             if ctype == self.COMPRESSION_ZLIB:
                 return zlib.decompress(data)
             if ctype == 1:
@@ -311,7 +335,8 @@ class AnvilWriter:
         async with self.lock:
             region_file = self._get_region_path(chunk_x, chunk_z, dimension, subdir)
             index = (chunk_x & 31) + (chunk_z & 31) * 32
-            raw = await asyncio.to_thread(self._read_chunk_sync, region_file, index)
+            raw = await asyncio.to_thread(
+                self._read_chunk_sync, region_file, index, chunk_x, chunk_z)
             if raw is None:
                 return False
             new_data = mutate(raw)
@@ -500,7 +525,24 @@ class AnvilWriter:
             file_sectors = (region_file.stat().st_size + SECTOR_SIZE - 1) // SECTOR_SIZE
         else:
             file_sectors = 0
-        sector_offset = self._find_free_run(locations, file_sectors, 1)
+        # 复用已有标记扇区：同一区块反复保存时不再每次新分配一扇区（否则
+        # 每保存一次泄漏 4 KiB，且位置表被不断改写）
+        sector_offset: int | None = None
+        existing = struct.unpack_from(">I", locations, index * 4)[0]
+        old_offset, old_count = existing >> 8, existing & 0xFF
+        if 2 <= old_offset < file_sectors and old_count == 1:
+            try:
+                with open(region_file, "rb") as fh:
+                    fh.seek(old_offset * SECTOR_SIZE)
+                    head = fh.read(5)
+                if (len(head) == 5
+                        and struct.unpack(">I", head[:4])[0] == 1
+                        and head[4] >= 128):
+                    sector_offset = old_offset
+            except OSError:
+                sector_offset = None
+        if sector_offset is None:
+            sector_offset = self._find_free_run(locations, file_sectors, 1)
         self._set_header_entry(
             locations, timestamps,
             index % 32, index // 32,

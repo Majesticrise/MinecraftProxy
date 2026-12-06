@@ -271,6 +271,9 @@ def _build_item(
     nbt_value: Any,
     item_names: dict[int, str],
 ) -> dict[str, Any]:
+    if count <= 0:
+        # count=0 是空槽；max(1, ...) 会凭空造出一个不存在的物品
+        return {}
     entry: dict[str, Any] = {
         "id": nbt.String(item_names.get(item_id, f"minecraft:unknown_{item_id}")),
         "Count": nbt.Byte(max(1, min(64, count))),

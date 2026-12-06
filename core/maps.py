@@ -60,10 +60,12 @@ class MapCollector:
                 if not (0 <= icon_count <= 1024):
                     return False
                 for _ in range(icon_count):
-                    buf.read_byte()   # type + rotation（同一字节）
-                    buf.read_byte()
-                    buf.read_byte()   # x
-                    buf.read_byte()   # z
+                    # 1.14+ 图标：type(VarInt，可能是多字节) + x(i8) + z(i8)
+                    # + direction(u8) + displayName(option anonymousNbt)
+                    buf.read_varint()   # type
+                    buf.read_byte()     # x
+                    buf.read_byte()     # z
+                    buf.read_ubyte()    # direction
                     if buf.read_bool():  # displayName 可选 NBT
                         _skip_optional_nbt(buf)
 

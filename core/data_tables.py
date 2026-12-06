@@ -21,6 +21,7 @@ from pathlib import Path
 from .block_registry import PRISMARINE_VERSION_DIRS
 from .logger import setup_logger
 from .paths import bundled_data_dir, writable_data_dir
+from .protocol_json import PROTOCOL_JSON_DIRS
 
 logger = setup_logger(__name__)
 
@@ -72,9 +73,17 @@ def _candidate_dirs(protocol_version: int | None) -> list[str]:
     known = PRISMARINE_VERSION_DIRS.get(proto)
     if known and known not in candidates:
         candidates.append(known)
-    for ver in sorted(PRISMARINE_VERSION_DIRS.values(), reverse=True):
-        if ver not in candidates:
-            candidates.append(ver)
+    # 回退只允许「不高于当前协议号」的版本（按协议号从新到旧）。旧实现按
+    # 目录名字典序取第一个，会把 578/735 回退到 26.1 并缓存未来版本映射，
+    # 造成物品/实体名系统性错位。
+    if proto > 0:
+        # 用 PROTOCOL_JSON_DIRS 而不是 PRISMARINE_VERSION_DIRS：后者把
+        # 107~340 映射到 "1.18"（那是方块表用的），对物品/实体表是错的
+        pairs = [(p, d) for p, d in PROTOCOL_JSON_DIRS.items() if p <= proto]
+        pairs += [(p, d) for p, d in LEGACY_DATA_DIRS.items() if p <= proto]
+        for _p, ver in sorted(pairs, key=lambda item: item[0], reverse=True):
+            if ver not in candidates:
+                candidates.append(ver)
     return candidates
 
 

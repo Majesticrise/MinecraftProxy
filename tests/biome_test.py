@@ -306,6 +306,26 @@ def test_anvil_structure():
                   f"expect {expect}")
 
 
+def _decode_biomes(container):
+    """按 Anvil 规则（palette + 6 位 data）解出 64 个群系名。"""
+    palette = [str(n) for n in container["palette"]]
+    data = container.get("data")
+    if data is None:
+        return [palette[0]] * 64
+    longs = [int(v) & 0xFFFFFFFFFFFFFFFF for v in data]
+    out = []
+    bit_pos = 0
+    for _ in range(64):
+        index = bit_pos >> 6
+        offset = bit_pos & 63
+        value = longs[index] >> offset
+        if offset + 6 > 64:
+            value |= longs[index + 1] << (64 - offset)
+        out.append(palette[value & 0x3F])
+        bit_pos += 6
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 8. 1.8 的 256 项降采样
 # ---------------------------------------------------------------------------
@@ -337,18 +357,18 @@ def test_legacy_1_8_biomes():
                           biome_registry=build_biome_registry(47),
                           normalize_biomes=True)
     root, _end = nbt.parse_named_tag(raw, 0)
-    palette = root["sections"][0]["biomes"]["palette"]
-    check("降采样后 64 项", isinstance(palette, list) and len(palette) == 64,
-          f"got {len(palette) if isinstance(palette, list) else palette}")
-    if isinstance(palette, list) and len(palette) == 64:
-        # 采样点是 (z4*4, x4*4)，即 x<8 -> desert；Y 方向重复 4 次
-        expect = ["minecraft:desert" if x4 < 2 else "minecraft:plains"
-                  for _y4 in range(4) for _z4 in range(4) for x4 in range(4)]
-        check("采样值正确（每 4 格取一点）", list(palette) == expect,
-              f"got {list(palette)[:8]} expect {expect[:8]}")
-        check("已归一化（无旧名）",
-              all(n in ("minecraft:desert", "minecraft:plains")
-                  for n in palette))
+    biomes = root["sections"][0]["biomes"]
+    decoded = _decode_biomes(biomes)
+    check("调色板去重后 2 项", len(biomes["palette"]) == 2,
+          f"got {len(biomes['palette'])}")
+    # 采样点是 (z4*4, x4*4)，即 x<8 -> desert；Y 方向重复 4 次
+    expect = ["minecraft:desert" if x4 < 2 else "minecraft:plains"
+              for _y4 in range(4) for _z4 in range(4) for x4 in range(4)]
+    check("6 位 data 解出 64 项且采样正确", decoded == expect,
+          f"got {decoded[:8]} expect {expect[:8]}")
+    check("已归一化（无旧名）",
+          all(n in ("minecraft:desert", "minecraft:plains")
+              for n in decoded))
 
 
 # ---------------------------------------------------------------------------
@@ -369,12 +389,12 @@ def test_legacy_1_16_biomes():
 
     breg = build_biome_registry(754)
     container = _build_legacy_biome_container(ids, breg, normalize=False)
-    palette = container["palette"]
-    check("64 项", len(palette) == 64, f"got {len(palette)}")
+    decoded = _decode_biomes(container)
+    check("调色板去重后 2 项", len(container["palette"]) == 2,
+          f"got {len(container['palette'])}")
     expect = ["minecraft:badlands" if x4 < 2 else "minecraft:plains"
               for _y4 in range(4) for _z4 in range(4) for x4 in range(4)]
-    check("只取 Y=0 层", list(palette) == expect,
-          f"got {list(palette)[:8]}")
+    check("只取 Y=0 层", decoded == expect, f"got {decoded[:8]}")
 
 
 def test_registry_data_packet():

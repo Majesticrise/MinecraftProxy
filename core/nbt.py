@@ -19,6 +19,10 @@ from __future__ import annotations
 import struct
 from typing import Any
 
+from .logger import setup_logger
+
+logger = setup_logger(__name__)
+
 TAG_END = 0
 TAG_BYTE = 1
 TAG_SHORT = 2
@@ -278,15 +282,27 @@ def _write_string(out: bytearray, text: str) -> None:
     out += raw
 
 
+def _clamp_int(value: Any, low: int, high: int, tag_name: str) -> int:
+    """定宽整数钳制：越界值（如 min_section_y=10 时的 Y=129）不应让整个
+    区块序列化抛 struct.error 被静默丢弃。"""
+    number = int(value)
+    if number < low or number > high:
+        clamped = low if number < low else high
+        logger.warning(
+            f"NBT {tag_name} 超出范围 [{low}, {high}]，已钳制为 {clamped}（原值 {number}）")
+        return clamped
+    return number
+
+
 def _write_payload(out: bytearray, value, tag_id: int) -> None:
     if tag_id == TAG_BYTE:
-        out += struct.pack(">b", int(value))
+        out += struct.pack(">b", _clamp_int(value, -128, 127, "Byte"))
     elif tag_id == TAG_SHORT:
-        out += struct.pack(">h", int(value))
+        out += struct.pack(">h", _clamp_int(value, -32768, 32767, "Short"))
     elif tag_id == TAG_INT:
-        out += struct.pack(">i", int(value))
+        out += struct.pack(">i", _clamp_int(value, -(2 ** 31), 2 ** 31 - 1, "Int"))
     elif tag_id == TAG_LONG:
-        out += struct.pack(">q", int(value))
+        out += struct.pack(">q", _clamp_int(value, -(2 ** 63), 2 ** 63 - 1, "Long"))
     elif tag_id == TAG_FLOAT:
         out += struct.pack(">f", float(value))
     elif tag_id == TAG_DOUBLE:
