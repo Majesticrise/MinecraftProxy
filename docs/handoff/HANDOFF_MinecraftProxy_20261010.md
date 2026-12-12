@@ -1212,6 +1212,19 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
+**2026-12-12（第二十六轮，2.7.7，25 套件 1606 断言、ruff、mypy 32 文件复验通过）**：
+
+| 类别 | 文件 | 改动 |
+|---|---|---|
+| **前提事实** | （调研结论） | **服务器从不下发结构数据**：`packet_map_chunk` 在 1.13.2 / 1.17 / 1.21.10 / 1.21.11 的字段都只有 `x, z, groundUp?, bitMap?, heightmaps?, biomes?, chunkData, blockEntities`（+1.17 起的光照掩码）。本地 `core/data/protocol_{760,766,774}.json` 与 PrismarineJS 数据双向核实，没有任何包携带 `StructureStart`。因此结构只能**客户端侧推断** |
+| **新模块** | `core/structures.py` | 新增（约 1000 行）。`StructureSignature` 17 个签名（村庄现代/旧版、要塞、林地府邸、试炼密室、远古城市、海底神殿、末地城、下界要塞、堡垒遗迹、废弃矿井、地牢、废弃传送门、紫水晶洞、古迹废墟、沙漠神殿、丛林神庙）；`scan_chunk()` 只存 required 方块坐标（上限 256/区块）+ 全部计数；`StructureCollector` 先按切比雪夫半径聚类再判定（≥2 种 required 命中）；`resolve_variant()` 群系优先、其次方块材料；`pack_chunk_coords()` / `unpack_chunk_coords()`（**x 低 32 位 / z 高 32 位**）；`build_start_tag()`；`merge_structures_into_root()`；`write_plan()`；`summarize()` |
+| **格式对齐** | `core/structures.py` / `core/chunk_format.py` | 以真实 1.21.10 世界（`标准文件/新的世界/region/r.0.0.mca`，15 个区块带 `starts`、7 种结构）为基准：`References` 是 **Compound**（`结构ID → LongArray`），旧代码写的是裸 `LongArray`——`build_chunk_nbt()` 已改；`starts` 键是**变体 ID**；start 键恰好 `ChunkX/ChunkZ/references/id/Children`；jigsaw 子键 12 个逐键对齐。`pool_element` 用 `minecraft:empty_pool_element`（不引用不存在的模板，避免加载时找资源） |
+| **接线** | `core/protocol.py` | `ProtocolParser` 新增 `structures` / `structures_nbt` 参数与 `structure_collector`；`_emit_chunk` 在合并方块改动之后扫描（否则刚放的方块认不出）；新增 `_dominant_biome()` 与 `_finalize_structures()`（聚类 → 回填 NBT → 写 `structures.json` → 汇总日志） |
+| **落盘** | `core/chunk_extractor.py` | 新增 `apply_structure_updates()`（`read_modify_write` 原子读改写，未落盘返回 False）与 `write_structure_report()`（临时文件 + `fsync` + `os.replace`） |
+| **入口** | `main.py` / `core/proxy.py` / `core/mirror.py` | 新增 `--no-structures` 与 `--structures-nbt {off,starts,full}`（默认 `full`），代理模式与镜像模式都透传 |
+| **测试** | `tests/structures_test.py` | 新增 144 条（含端到端落盘并读回）：长整型打包对照真实值（`64424509458 ↔ (18,15)`）、签名表自检（高频方块不得进 required）、协议版本门控、三种节布局扫描、切比雪夫聚类、变体解析与负向降级、`starts` 键集合与 jigsaw 子键**逐键对照真实世界**、`References` 合并去重与裸 LongArray 纠正、写盘计划、NBT 往返、协议层与 CLI/镜像接线 |
+| **文档** | `README.md` / 本文档 | 功能表新增「结构识别」；参数表新增两个开关；「已知限制」新增「结构是推断出来的」四条；断言数 1462 → 1606、套件 24 → 25；目录树补 `core/structures.py` |
+
 **2026-12-12（第二十五轮，2.7.6，24 套件 1462 断言、ruff、mypy 26 文件复验通过）**：
 
 | 类别 | 文件 | 改动 |
@@ -1610,7 +1623,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-12 实测更新（24 套件 / 1462 断言 / mypy 31 文件）
+- [x] 测试与静态检查数字已按 2026-12-12 实测更新（25 套件 / 1606 断言 / mypy 32 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

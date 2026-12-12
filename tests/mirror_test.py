@@ -78,6 +78,8 @@ class _DummyServer:
     world_dir = "."
     block_map = None
     allow_download = False
+    structures = True
+    structures_nbt = "full"
 
 
 # ---------------------------------------------------------------- 单元

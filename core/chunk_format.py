@@ -2222,7 +2222,10 @@ def build_chunk_nbt(
         "sections": nbt.List(nbt.TAG_COMPOUND, sections),
         "Heightmaps": heightmaps,
         "structures": nbt.compound({
-            "References": nbt.LongArray([]),
+            # 真实 1.21.10 世界（Paper 生成）里 `References` 是
+            # Compound（`结构ID -> LongArray`），不是裸 LongArray。
+            # 写成裸 LongArray 会让读结构的工具类型不符。
+            "References": nbt.compound({}),
             "starts": nbt.compound({}),
         }),
         "block_ticks": nbt.List(nbt.TAG_COMPOUND, []),

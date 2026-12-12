@@ -26,6 +26,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **方块改动追平** | `Block Change` / `Multi Block Change` 逐格记录，区块未落盘并进内存、已落盘原子读改写，会话结束再兜底补写——导出的就是**退出那一刻**的方块状态 |
 | **世界时间/难度** | `Update Time` / `Game State Change` / `Server Difficulty` 写进 `level.dat` 的 `DayTime` / `GameType` / `Difficulty` |
 | **方块实体更新** | 区块发出后改动的告示牌文字、置物架（Shelf，1.21.9，可放 3 格物品）等方块实体，由 `Block Entity Data` 包按坐标合并回区块（去重 / 缺 `id` 自动继承 / 按维度隔离），会话收尾兜底写盘 |
+| **结构识别** | 服务器从不下发结构数据（`Map Chunk` 从 1.13 到 1.21 都没有结构字段），因此按「方块签名 + 聚类」在客户端侧推断村庄 / 要塞 / 林地府邸 / 试炼密室等 16 类结构，再按真实 1.21.10 的格式写回存档：`structures.starts`（键是**变体 ID**，带 `Children` jigsaw 片段）与 `structures.References`（**Compound**，`结构ID → LongArray`，x 低 32 位 / z 高 32 位）；同时输出 `structures.json` 便于外部工具读取。判定不成立就什么都不写（不伪造），置信度分 `high` / `medium` / `low`；`--no-structures` 关闭，`--structures-nbt {off,starts,full}` 控制回填粒度 |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
 | **免安装 exe / 自动构建** | GitHub Actions 自动构建 Windows onedir 免安装包（`MinecraftProxy.exe` + `_internal/`，**非单文件**）与 `mc-mirror-agent.jar`；打 `v*` tag 自动发布到 Release，用户无需装 Python |
 
@@ -248,6 +249,7 @@ MinecraftProxy/
 │   ├── block_registry.py   # 方块状态 ID → 方块名
 │   ├── biome_registry.py   # 生物群系 ID → 名称（数字表 / 网络注册表）
 │   ├── legacy_blocks.py    # 1.8 ~ 1.12.2 数字 (id, meta) → 现代方块名
+│   ├── structures.py       # 结构识别（方块签名聚类）与 structures.starts 回填
 │   ├── level_dat.py        # level.dat 生成
 │   ├── nbt.py              # NBT 读写
 │   ├── datatypes.py        # 二进制读取器
@@ -315,6 +317,8 @@ python main.py --target mc.example.com --debug
 | `--world-dir` | `./downloaded_world` | 世界输出目录 |
 | `--block-map` | 无 | 指定 `blocks.json` |
 | `--no-download` | 关 | 禁止联网下载方块表 |
+| `--no-structures` | 关 | 关闭结构识别（不写 `structures.json`，也不回填 `structures.starts`） |
+| `--structures-nbt` | `full` | 结构回填粒度：`off` 只写 JSON / `starts` 只写起点 / `full` 连 `Children` 一起写 |
 | `--debug` | 关 | 输出 DEBUG 日志 |
 | `--max-connections` | `8` | 同时允许的客户端连接数上限 |
 | `--no-prompt` | 关 | 不交互提问（适合脚本） |
@@ -458,7 +462,7 @@ dist/MinecraftProxy/
 ```bash
 # 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
 # 2) 提交后打 tag（tag 必须与 __version__ 相同，否则 release job 直接失败）
-git tag v2.7.6 && git push origin v2.7.6
+git tag v2.7.7 && git push origin v2.7.7
 ```
 
 `fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
@@ -472,7 +476,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 24 个套件共 1462 条断言，全部通过：
+当前 25 个套件共 1606 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -494,6 +498,7 @@ python tests/audit.py              # 能力边界审计
 | `legacy112_test.py` | 251 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
 | `srv_test.py` | 32 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
 | `protocol_774_test.py` | 91 | **1.21.11 兼容性**（配置阶段包表与方向别名 / 求值器 native 类型 / **LpVec3 编解码（Wiki 四组样向量 + 静止单字节）** / 774 Spawn Entity·Teleport·Sync Entity Position / 静止与移动矿车 / 容器覆盖统计 / Synchronize Player Position / Map Data 图标 / 压缩帧有界解压 / 路径穿越与 NBT 钳制 / `.mcc` 外置区块 / **方块增量（Block Change·Multi Block Change·Update Light）与 level.dat 时间难度**） |
+| `structures_test.py` | 144 | **结构识别与回填**（签名表自检 / 长整型打包对照真实值 / 扫描三种节布局 / 切比雪夫聚类 / 变体解析与负向降级 / `starts` 键集合与 jigsaw 子键**逐键对照真实 1.21.10 世界** / `References` 合并与去重 / 写盘计划 / NBT 往返 / 协议层与 CLI 接线 / **端到端落盘并读回 `.mca` 与 `structures.json`**） |
 | `protosession_test.py` | 57 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
@@ -583,6 +588,16 @@ ruff check .
   （并据 `tickDayTime` 决定 `doDaylightCycle`），`Game State Change` 的 gamemode
   写进 `GameType`，`Server Difficulty` 写进 `Difficulty`；服务器没发这些包时用
   默认值（6000 刻 / 创造 / 简单）
+- **结构是「推断」出来的，不是服务器给的**：`Map Chunk` 包从 1.13 到 1.21
+  都不带结构字段，所以结构靠方块签名聚类推断。因此：
+  - `origin_chunk` 是**命中方块的质心**，不是原版的生成原点；原版逐 piece 的
+    布局也拿不到，`Children` 里只有一个覆盖整个包围盒的片段（用
+    `minecraft:empty_pool_element`，不引用任何模板，加载时不会去找资源）
+  - 地牢（`monster_room`）与紫水晶洞（`amethyst_geode`）在原版是**地物**
+    （feature）而不是结构，只出现在 `structures.json`，**不会**写进 `starts`
+  - 只走到部分区块时（比如没逛完的村庄）可能因命中方块不足而不判定；
+    这种情况下宁可什么都不写，也不伪造一个 `starts`
+  - `structures.json` 里 `wrote_nbt` / `nbt_mode` 记录该实例是否真的写进了存档
 - **地图画需要对应 mod/指令取出查看**：导出的 `data/map_<id>.dat` 可用
   `/give @s filled_map[minecraft:map_id=<id>]`（1.20.5+）取出
 - **生物群系已真实识别**（不再是占位值）：

@@ -1,0 +1,981 @@
+"""
+结构识别与写回（启发式）
+
+**事实前提**：服务端从不下发结构数据。逐版本核对 PrismarineJS 的
+`protocol.json`（1.13.2 / 1.17 / 1.19 / 1.20.5 / 1.21.11），
+`packet_map_chunk` 从来没有 `structures` 字段，也没有任何别的包携带
+`StructureStart`。客户端（也就是本代理）只收到方块。
+
+所以结构只能从方块内容反推 —— 本模块做的是**启发式识别**，不是权威数据。
+误报/漏报靠 `confidence` 与 `evidence` 透明化。
+
+写回的 NBT 形状按真实 1.21.10 世界（Paper 生成，见测试里的金样本）逐字段对齐：
+
+    structures:
+      References: { <结构ID>: LongArray }        # x 在低 32 位、z 在高 32 位
+      starts:
+        <结构ID>:
+          ChunkX: Int, ChunkZ: Int, references: Int, id: String,
+          Children: [ { BB, GD, O, PosX, PosY, PosZ, ground_level_delta,
+                        id: "minecraft:jigsaw", junctions, liquid_settings,
+                        pool_element, rotation } ]
+
+注意两点与直觉相反的事实：
+
+* 顶层是 `References`（大写），而 `starts.<id>` 里的计数字段是
+  `references`（小写）。写反了工具读不到。
+* `starts` 的键是**变体 ID**（`minecraft:village_desert`），不是通用名。
+  写成 `minecraft:village` 游戏在注册表里查不到，会退化成空 start。
+
+另外，地牢（`monster_room`）与紫水晶洞（`amethyst_geode`）在 1.18+ 是
+**feature 而不是 structure**，注册表里没有这两项，**不能写进 `starts`**，
+只进 JSON 报告。
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
+
+from . import nbt
+from .logger import setup_logger
+
+if TYPE_CHECKING:                      # 只为类型标注，避免运行时循环导入
+    from .block_registry import BlockStateRegistry
+    from .chunk_format import ParsedChunk
+
+logger = setup_logger(__name__)
+
+SECTION_BLOCK_COUNT = 4096
+
+# 每个区块最多记多少条锚点坐标（防止异常区块把内存吃满）
+MAX_ANCHORS_PER_CHUNK = 256
+# 跟踪的区块总数上限（长时间挂机时按 FIFO 淘汰最旧的）
+MAX_TRACKED_CHUNKS = 200_000
+# unclassified 列表上限（否则每个箱子/火把都会进来）
+MAX_UNCLASSIFIED = 512
+
+# 协议版本阈值（PrismarineJS protocolVersions.json）
+PROTOCOL_1_14 = 477
+PROTOCOL_1_16 = 735
+PROTOCOL_1_17 = 755
+PROTOCOL_1_19 = 759
+PROTOCOL_1_20 = 763
+PROTOCOL_1_21 = 767
+
+# 高频方块：绝不能当 required，否则一个区块就能出几千个命中，
+# 内存和误报都会失控（只能进 optional）
+HIGH_FREQUENCY_BLOCKS = frozenset({
+    "minecraft:sculk",
+    "minecraft:deepslate",
+    "minecraft:stone",
+    "minecraft:cobblestone",
+    "minecraft:gravel",
+    "minecraft:sand",
+    "minecraft:dirt",
+    "minecraft:terracotta",
+    "minecraft:netherrack",
+    "minecraft:sandstone",
+    "minecraft:oak_planks",
+    "minecraft:smooth_stone",
+    "minecraft:tuff",
+    "minecraft:basalt",
+    "minecraft:blackstone",
+    "minecraft:air",
+    "minecraft:cave_air",
+})
+
+# 负向证据：自然生成绝不会出现这些方块，出现即说明被插件/创造模式干预。
+# 只降级 confidence，不拒绝实例。
+_NEGATIVE_BLOCKS = (
+    "minecraft:command_block",
+    "minecraft:chain_command_block",
+    "minecraft:repeating_command_block",
+    "minecraft:barrier",
+    "minecraft:structure_void",
+    "minecraft:light",
+)
+
+Confidence = Literal["high", "medium", "low"]
+
+
+@dataclass(frozen=True)
+class StructureSignature:
+    """一种结构的识别签名"""
+
+    key: str                                  # "village"
+    name_zh: str                              # "村庄"
+    # 写进 starts 的默认完整 ID；None 表示它是 feature，不能写 NBT
+    structure_id: str | None
+    # 簇内至少要出现的方块种类数（含 required 的每一种）
+    required: dict[str, int]
+    optional: dict[str, int]
+    radius_chunks: int                        # 聚类半径（切比雪夫，区块为单位）
+    dimension: str                            # 硬约束
+    # 变体解析：先看生物群系，再看方块材料
+    biome_variants: tuple[tuple[str, str], ...] = ()
+    block_variants: tuple[tuple[str, str], ...] = ()
+    min_protocol_version: int | None = None
+    max_protocol_version: int | None = None
+
+    @property
+    def writable(self) -> bool:
+        return self.structure_id is not None
+
+
+# ---------------------------------------------------------------------------
+# 签名表
+#
+# required 的挑选标准：自然生成里稀有、且不会被玩家随手大量放置；
+# 每种结构都要求「至少 2 种 required 同时出现」才成立，单个锚点不算。
+# ---------------------------------------------------------------------------
+SIGNATURES: tuple[StructureSignature, ...] = (
+    StructureSignature(
+        key="village",
+        name_zh="村庄",
+        structure_id="minecraft:village_plains",
+        required={
+            "minecraft:bell": 1,
+            "minecraft:composter": 1,
+            "minecraft:smoker": 1,
+            "minecraft:blast_furnace": 1,
+            "minecraft:cartography_table": 1,
+            "minecraft:fletching_table": 1,
+            "minecraft:grindstone": 1,
+            "minecraft:stonecutter": 1,
+            "minecraft:lectern": 1,
+        },
+        optional={"minecraft:hay_block": 1, "minecraft:beehive": 1},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+        biome_variants=(
+            ("minecraft:desert", "minecraft:village_desert"),
+            ("minecraft:savanna", "minecraft:village_savanna"),
+            ("minecraft:savanna_plateau", "minecraft:village_savanna"),
+            ("minecraft:windswept_savanna", "minecraft:village_savanna"),
+            ("minecraft:taiga", "minecraft:village_taiga"),
+            ("minecraft:snowy_plains", "minecraft:village_snowy"),
+            ("minecraft:snowy_taiga", "minecraft:village_snowy"),
+            ("minecraft:ice_spikes", "minecraft:village_snowy"),
+            ("minecraft:plains", "minecraft:village_plains"),
+            ("minecraft:sunflower_plains", "minecraft:village_plains"),
+        ),
+        block_variants=(
+            ("minecraft:sandstone", "minecraft:village_desert"),
+            ("minecraft:cut_sandstone", "minecraft:village_desert"),
+            ("minecraft:acacia_planks", "minecraft:village_savanna"),
+            ("minecraft:snow_block", "minecraft:village_snowy"),
+            ("minecraft:spruce_planks", "minecraft:village_taiga"),
+        ),
+        min_protocol_version=PROTOCOL_1_14,
+    ),
+    # 1.8 ~ 1.13 的村庄没有钟和工作站点方块，只能用农田/书架/门判定
+    StructureSignature(
+        key="village_legacy",
+        name_zh="村庄（1.12 及更早）",
+        structure_id="minecraft:village_plains",
+        required={
+            "minecraft:farmland": 4,
+            "minecraft:bookshelf": 1,
+            "minecraft:oak_door": 2,
+            "minecraft:crafting_table": 1,
+        },
+        optional={"minecraft:cobblestone": 16, "minecraft:hay_block": 1},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+        max_protocol_version=PROTOCOL_1_14 - 1,
+    ),
+    StructureSignature(
+        key="stronghold",
+        name_zh="要塞",
+        structure_id="minecraft:stronghold",
+        required={
+            "minecraft:end_portal_frame": 1,
+            "minecraft:infested_stone_bricks": 1,
+            "minecraft:infested_stone": 1,
+            "minecraft:infested_mossy_stone_bricks": 1,
+            "minecraft:infested_cracked_stone_bricks": 1,
+        },
+        optional={"minecraft:mossy_stone_bricks": 8, "minecraft:bookshelf": 1},
+        radius_chunks=8,
+        dimension="minecraft:overworld",
+    ),
+    StructureSignature(
+        key="mansion",
+        name_zh="林地府邸",
+        structure_id="minecraft:mansion",
+        required={
+            "minecraft:dark_oak_planks": 32,
+            "minecraft:birch_planks": 8,
+            "minecraft:white_wool": 4,
+            "minecraft:bookshelf": 4,
+        },
+        optional={
+            "minecraft:glass_pane": 8,
+            "minecraft:red_carpet": 2,
+            "minecraft:dark_oak_log": 8,
+        },
+        radius_chunks=4,
+        dimension="minecraft:overworld",
+        min_protocol_version=PROTOCOL_1_14,
+    ),
+    StructureSignature(
+        key="trial_chambers",
+        name_zh="试炼大厅",
+        structure_id="minecraft:trial_chambers",
+        required={
+            "minecraft:trial_spawner": 1,
+            "minecraft:vault": 1,
+            "minecraft:chiseled_tuff": 4,
+            "minecraft:polished_tuff": 4,
+            "minecraft:tuff_bricks": 4,
+        },
+        optional={"minecraft:waxed_copper_bulb": 1, "minecraft:copper_grate": 1},
+        radius_chunks=4,
+        dimension="minecraft:overworld",
+        min_protocol_version=PROTOCOL_1_21,
+    ),
+    StructureSignature(
+        key="ancient_city",
+        name_zh="远古城市",
+        structure_id="minecraft:ancient_city",
+        required={
+            "minecraft:reinforced_deepslate": 1,
+            "minecraft:sculk_catalyst": 1,
+            "minecraft:sculk_shrieker": 1,
+        },
+        optional={"minecraft:deepslate_bricks": 16, "minecraft:sculk_vein": 16},
+        radius_chunks=5,
+        dimension="minecraft:overworld",
+        min_protocol_version=PROTOCOL_1_19,
+    ),
+    StructureSignature(
+        key="monument",
+        name_zh="海底神殿",
+        structure_id="minecraft:monument",
+        required={
+            "minecraft:prismarine_bricks": 8,
+            "minecraft:sea_lantern": 4,
+            "minecraft:dark_prismarine": 8,
+        },
+        optional={"minecraft:wet_sponge": 1, "minecraft:gold_block": 1},
+        radius_chunks=4,
+        dimension="minecraft:overworld",
+    ),
+    StructureSignature(
+        key="end_city",
+        name_zh="末地城",
+        structure_id="minecraft:end_city",
+        required={
+            "minecraft:purpur_block": 8,
+            "minecraft:end_stone_bricks": 8,
+            "minecraft:purpur_pillar": 4,
+        },
+        optional={"minecraft:magenta_stained_glass": 2, "minecraft:end_rod": 2},
+        radius_chunks=4,
+        dimension="minecraft:the_end",
+    ),
+    StructureSignature(
+        key="fortress",
+        name_zh="下界要塞",
+        structure_id="minecraft:fortress",
+        required={
+            "minecraft:nether_bricks": 16,
+            "minecraft:nether_brick_fence": 4,
+            "minecraft:blaze_spawner": 1,
+        },
+        optional={"minecraft:soul_sand": 8},
+        radius_chunks=5,
+        dimension="minecraft:the_nether",
+    ),
+    StructureSignature(
+        key="bastion",
+        name_zh="堡垒遗迹",
+        structure_id="minecraft:bastion_remnant",
+        required={
+            "minecraft:gilded_blackstone": 1,
+            "minecraft:polished_blackstone_bricks": 8,
+        },
+        # blackstone / basalt 在玄武岩三角洲也会成片出现，只能当辅助证据
+        optional={
+            "minecraft:blackstone": 16,
+            "minecraft:basalt": 8,
+        },
+        radius_chunks=4,
+        dimension="minecraft:the_nether",
+        min_protocol_version=PROTOCOL_1_16,
+    ),
+    StructureSignature(
+        key="mineshaft",
+        name_zh="废弃矿井",
+        structure_id="minecraft:mineshaft",
+        required={
+            "minecraft:cobweb": 2,
+            "minecraft:rail": 4,
+            "minecraft:oak_fence": 4,
+        },
+        optional={"minecraft:spawner": 1, "minecraft:oak_planks": 16},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+        biome_variants=(
+            ("minecraft:badlands", "minecraft:mineshaft_mesa"),
+            ("minecraft:eroded_badlands", "minecraft:mineshaft_mesa"),
+            ("minecraft:wooded_badlands", "minecraft:mineshaft_mesa"),
+        ),
+        block_variants=(
+            ("minecraft:red_sand", "minecraft:mineshaft_mesa"),
+        ),
+    ),
+    # 地牢在 1.18+ 是 feature（monster_room），注册表里没有这个结构，不能写 NBT
+    StructureSignature(
+        key="dungeon",
+        name_zh="地牢",
+        structure_id=None,
+        required={
+            "minecraft:spawner": 1,
+            "minecraft:mossy_cobblestone": 8,
+        },
+        optional={"minecraft:cobblestone": 8, "minecraft:chest": 1},
+        radius_chunks=1,
+        dimension="minecraft:overworld",
+    ),
+    StructureSignature(
+        key="ruined_portal",
+        name_zh="废弃传送门",
+        structure_id="minecraft:ruined_portal",
+        required={
+            "minecraft:crying_obsidian": 1,
+            "minecraft:obsidian": 4,
+        },
+        optional={"minecraft:netherrack": 4, "minecraft:magma_block": 2},
+        radius_chunks=2,
+        dimension="minecraft:overworld",
+        biome_variants=(
+            ("minecraft:desert", "minecraft:ruined_portal_desert"),
+            ("minecraft:jungle", "minecraft:ruined_portal_jungle"),
+            ("minecraft:swamp", "minecraft:ruined_portal_swamp"),
+            ("minecraft:windswept_hills", "minecraft:ruined_portal_mountain"),
+            ("minecraft:windswept_gravelly_hills", "minecraft:ruined_portal_mountain"),
+            ("minecraft:windswept_forest", "minecraft:ruined_portal_mountain"),
+            ("minecraft:stony_peaks", "minecraft:ruined_portal_mountain"),
+            ("minecraft:jagged_peaks", "minecraft:ruined_portal_mountain"),
+            ("minecraft:frozen_peaks", "minecraft:ruined_portal_mountain"),
+            ("minecraft:stony_shore", "minecraft:ruined_portal_mountain"),
+            ("minecraft:ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:deep_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:warm_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:lukewarm_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:cold_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:deep_cold_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:deep_lukewarm_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:frozen_ocean", "minecraft:ruined_portal_ocean"),
+            ("minecraft:deep_frozen_ocean", "minecraft:ruined_portal_ocean"),
+        ),
+        min_protocol_version=PROTOCOL_1_16,
+    ),
+    # 紫水晶洞是 feature（geode），同样不能写 NBT
+    StructureSignature(
+        key="amethyst_geode",
+        name_zh="紫水晶洞",
+        structure_id=None,
+        required={
+            "minecraft:budding_amethyst": 1,
+            "minecraft:amethyst_block": 8,
+            "minecraft:calcite": 8,
+        },
+        optional={"minecraft:amethyst_cluster": 1},
+        radius_chunks=2,
+        dimension="minecraft:overworld",
+        min_protocol_version=PROTOCOL_1_17,
+    ),
+    StructureSignature(
+        key="trail_ruins",
+        name_zh="古迹废墟",
+        structure_id="minecraft:trail_ruins",
+        required={
+            "minecraft:suspicious_gravel": 1,
+            "minecraft:mud_bricks": 8,
+        },
+        optional={"minecraft:terracotta": 8, "minecraft:gravel": 16},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+        min_protocol_version=PROTOCOL_1_20,
+    ),
+    StructureSignature(
+        key="desert_pyramid",
+        name_zh="沙漠神殿",
+        structure_id="minecraft:desert_pyramid",
+        required={
+            "minecraft:chiseled_sandstone": 4,
+            "minecraft:cut_sandstone": 8,
+            "minecraft:orange_terracotta": 1,
+        },
+        optional={"minecraft:sandstone_stairs": 1, "minecraft:blue_terracotta": 1},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+    ),
+    StructureSignature(
+        key="jungle_temple",
+        name_zh="丛林神庙",
+        structure_id="minecraft:jungle_temple",
+        required={
+            "minecraft:chiseled_stone_bricks": 4,
+            "minecraft:mossy_cobblestone": 8,
+        },
+        optional={"minecraft:tripwire_hook": 1, "minecraft:vine": 8},
+        radius_chunks=3,
+        dimension="minecraft:overworld",
+    ),
+)
+
+
+def _collect_blocks(attr: str) -> frozenset[str]:
+    names: set[str] = set()
+    for signature in SIGNATURES:
+        names.update(getattr(signature, attr))
+    return frozenset(names)
+
+
+REQUIRED_BLOCKS = _collect_blocks("required")
+OPTIONAL_BLOCKS = _collect_blocks("optional")
+CONCERN_BLOCKS = REQUIRED_BLOCKS | OPTIONAL_BLOCKS | frozenset(_NEGATIVE_BLOCKS)
+
+
+# ---------------------------------------------------------------------------
+# 扫描
+# ---------------------------------------------------------------------------
+@dataclass
+class ChunkScan:
+    """单个区块的扫描结果
+
+    只保留 required 方块的坐标（用于包围盒与聚类），optional / 负向方块
+    只保留计数 —— 这是内存可控的关键。
+    """
+
+    anchors: list[tuple[str, int, int, int]] = field(default_factory=list)
+    counts: dict[str, int] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return bool(self.anchors or self.counts)
+
+
+def _palette_names(section: Any, registry: Any) -> list[str | None]:
+    palette = getattr(section, "block_palette", None)
+    if not palette:
+        return []
+    names: list[str | None] = []
+    for state_id in palette:
+        state = registry.name_for(int(state_id))
+        names.append(state.name if state is not None else None)
+    return names
+
+
+def scan_chunk(
+    chunk: ParsedChunk,
+    registry: BlockStateRegistry | None,
+) -> ChunkScan:
+    """扫一个区块里所有 concern 方块。
+
+    性能关键：先看每节的调色板，没有锚点就整节跳过；普通区块只做
+    24 次小集合查找。
+    """
+    scan = ChunkScan()
+    if registry is None or not getattr(registry, "loaded", False):
+        return scan
+
+    base_y = chunk.min_section_y
+    origin_x = chunk.x * 16
+    origin_z = chunk.z * 16
+
+    for index, section in enumerate(chunk.sections):
+        section_y = base_y + index
+        single = getattr(section, "block_single", None)
+        if single is not None:
+            state = registry.name_for(int(single))
+            name = state.name if state is not None else None
+            if name in CONCERN_BLOCKS:
+                scan.counts[name] = scan.counts.get(name, 0) + SECTION_BLOCK_COUNT
+            continue
+
+        names = _palette_names(section, registry)
+        if names:
+            if not any(name in CONCERN_BLOCKS for name in names):
+                continue
+            states = getattr(section, "block_states", None) or []
+            for local, palette_index in enumerate(states):
+                if local >= SECTION_BLOCK_COUNT:
+                    break
+                if palette_index >= len(names):
+                    continue
+                name = names[palette_index]
+                if name is None or name not in CONCERN_BLOCKS:
+                    continue
+                scan.counts[name] = scan.counts.get(name, 0) + 1
+                if (name in REQUIRED_BLOCKS
+                        and len(scan.anchors) < MAX_ANCHORS_PER_CHUNK):
+                    scan.anchors.append((
+                        name,
+                        origin_x + (local & 15),
+                        section_y * 16 + ((local >> 8) & 15),
+                        origin_z + ((local >> 4) & 15),
+                    ))
+            continue
+
+        # 直接模式（1.13~1.17 且无调色板）：值就是全局状态 ID
+        states = getattr(section, "block_states", None) or []
+        for local, state_id in enumerate(states):
+            if local >= SECTION_BLOCK_COUNT:
+                break
+            state = registry.name_for(int(state_id))
+            name = state.name if state is not None else None
+            if name is None or name not in CONCERN_BLOCKS:
+                continue
+            scan.counts[name] = scan.counts.get(name, 0) + 1
+            if name in REQUIRED_BLOCKS and len(scan.anchors) < MAX_ANCHORS_PER_CHUNK:
+                scan.anchors.append((
+                    name,
+                    origin_x + (local & 15),
+                    section_y * 16 + ((local >> 8) & 15),
+                    origin_z + ((local >> 4) & 15),
+                ))
+
+    return scan
+
+
+# ---------------------------------------------------------------------------
+# 聚类与判定
+# ---------------------------------------------------------------------------
+@dataclass
+class StructureInstance:
+    """一个识别出来的结构实例"""
+
+    dimension: str
+    key: str
+    name_zh: str
+    structure_id: str | None
+    confidence: Confidence
+    chunks: int
+    bounds: tuple[int, int, int, int, int, int]
+    origin_chunk: tuple[int, int]
+    anchor_counts: dict[str, int]
+    evidence: dict[str, Any]
+    chunk_list: list[tuple[int, int]] = field(default_factory=list)
+    wrote_nbt: bool = False
+    nbt_mode: str = "full"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "type": self.key,
+            "name": self.name_zh,
+            "variant": self.structure_id,
+            "confidence": self.confidence,
+            "chunks": self.chunks,
+            "bounds": [list(self.bounds[:3]), list(self.bounds[3:])],
+            "origin_chunk": list(self.origin_chunk),
+            "origin_is_estimate": True,
+            "wrote_nbt": self.wrote_nbt,
+            "nbt_mode": self.nbt_mode,
+            "anchor_counts": dict(self.anchor_counts),
+            "evidence": dict(self.evidence),
+        }
+
+
+@dataclass
+class _ChunkRecord:
+    scan: ChunkScan
+    biome: str | None = None
+
+
+def _signature_allowed(
+    signature: StructureSignature, protocol_version: int | None
+) -> bool:
+    if protocol_version is None:
+        return True
+    if (signature.min_protocol_version is not None
+            and protocol_version < signature.min_protocol_version):
+        return False
+    return not (signature.max_protocol_version is not None
+                and protocol_version > signature.max_protocol_version)
+
+
+def _cluster(
+    keys: set[tuple[int, int]], radius: int
+) -> list[set[tuple[int, int]]]:
+    """按切比雪夫距离把区块并成簇"""
+    remaining = set(keys)
+    clusters: list[set[tuple[int, int]]] = []
+    while remaining:
+        seed = remaining.pop()
+        component = {seed}
+        stack = [seed]
+        while stack:
+            cx, cz = stack.pop()
+            neighbours = {
+                (cx + dx, cz + dz)
+                for dx in range(-radius, radius + 1)
+                for dz in range(-radius, radius + 1)
+            }
+            hit = neighbours & remaining
+            if hit:
+                remaining -= hit
+                component |= hit
+                stack.extend(hit)
+        clusters.append(component)
+    return clusters
+
+
+def resolve_variant(
+    signature: StructureSignature,
+    biome: str | None,
+    counts: dict[str, int],
+) -> tuple[str | None, str | None]:
+    """解析变体 ID，返回 (结构 ID, 依据)。
+
+    依据为 `"biome"` / `"block"` / `"default"`；都解析不出来时返回
+    (None, None) —— 宁可不写 NBT，也不写一个注册表里查不到的 ID。
+    """
+    if signature.structure_id is None:
+        return None, None
+    if biome:
+        for name, variant in signature.biome_variants:
+            if biome == name:
+                return variant, "biome"
+    for block, variant in signature.block_variants:
+        if counts.get(block, 0) > 0:
+            return variant, "block"
+    return signature.structure_id, "default"
+
+
+class StructureCollector:
+    """收集各区块的扫描结果，收尾时聚类成结构实例"""
+
+    def __init__(
+        self,
+        protocol_version: int | None = None,
+        biome_registry: Any = None,
+    ):
+        self.protocol_version = protocol_version
+        self.biome_registry = biome_registry
+        self._chunks: dict[tuple[str, int, int], _ChunkRecord] = {}
+        self._order: deque[tuple[str, int, int]] = deque()
+
+    def __bool__(self) -> bool:
+        return bool(self._chunks)
+
+    def add_chunk(
+        self,
+        dimension: str,
+        chunk_x: int,
+        chunk_z: int,
+        scan: ChunkScan,
+        biome: str | None = None,
+    ) -> None:
+        if not scan:
+            return
+        key = (dimension, chunk_x, chunk_z)
+        if key not in self._chunks:
+            self._order.append(key)
+        self._chunks[key] = _ChunkRecord(scan=scan, biome=biome)
+        while len(self._chunks) > MAX_TRACKED_CHUNKS:
+            oldest = self._order.popleft()
+            self._chunks.pop(oldest, None)
+
+    # ---------------------------------------------------------------- 收尾
+    def finalize(self) -> tuple[list[StructureInstance], list[dict[str, Any]]]:
+        """返回 (结构实例列表, unclassified 列表)"""
+        if not self._chunks:
+            return [], []
+
+        dimensions = sorted({key[0] for key in self._chunks})
+        instances: list[StructureInstance] = []
+        unclassified: list[dict[str, Any]] = []
+
+        for signature in SIGNATURES:
+            if not _signature_allowed(signature, self.protocol_version):
+                continue
+            for dimension in dimensions:
+                if dimension != signature.dimension:
+                    continue
+                candidates: set[tuple[int, int]] = set()
+                for (dim, cx, cz), record in self._chunks.items():
+                    if dim != dimension:
+                        continue
+                    if any(name in signature.required
+                           for name, *_rest in record.scan.anchors):
+                        candidates.add((cx, cz))
+                if not candidates:
+                    continue
+                for cluster in _cluster(candidates, signature.radius_chunks):
+                    result = self._evaluate(signature, dimension, cluster)
+                    if result is None:
+                        continue
+                    if result[0] is None:
+                        if len(unclassified) < MAX_UNCLASSIFIED:
+                            unclassified.append(result[1])
+                    else:
+                        instances.append(result[0])
+
+        instances.sort(key=lambda item: (item.dimension, item.key))
+        return instances, unclassified
+
+    def _evaluate(
+        self,
+        signature: StructureSignature,
+        dimension: str,
+        cluster: set[tuple[int, int]],
+    ) -> tuple[StructureInstance | None, dict[str, Any]] | None:
+        counts: dict[str, int] = {}
+        points: list[tuple[int, int, int]] = []
+        biomes: dict[str, int] = {}
+
+        for cx, cz in cluster:
+            record = self._chunks.get((dimension, cx, cz))
+            if record is None:
+                continue
+            for name, value in record.scan.counts.items():
+                counts[name] = counts.get(name, 0) + value
+            for name, x, y, z in record.scan.anchors:
+                if name in signature.required:
+                    points.append((x, y, z))
+            if record.biome:
+                biomes[record.biome] = biomes.get(record.biome, 0) + 1
+
+        if not points:
+            return None
+
+        matched = [
+            name for name, minimum in signature.required.items()
+            if counts.get(name, 0) >= minimum
+        ]
+        if not matched:
+            return None
+
+        biome = max(biomes, key=lambda name: biomes[name]) if biomes else None
+        anchor_counts = {
+            name: counts[name] for name in sorted(signature.required)
+            if counts.get(name, 0) > 0
+        }
+
+        # 只命中 1 种 required：不成立，进 unclassified
+        if len(matched) < 2:
+            return None, {
+                "dimension": dimension,
+                "type": signature.key,
+                "chunks": len(cluster),
+                "anchor_counts": anchor_counts,
+            }
+
+        min_x = min(p[0] for p in points)
+        min_y = min(p[1] for p in points)
+        min_z = min(p[2] for p in points)
+        max_x = max(p[0] for p in points)
+        max_y = max(p[1] for p in points)
+        max_z = max(p[2] for p in points)
+
+        centroid_x = sum(p[0] for p in points) // len(points)
+        centroid_z = sum(p[2] for p in points) // len(points)
+
+        variant, variant_source = resolve_variant(signature, biome, counts)
+        optional_matched = [
+            name for name in signature.optional if counts.get(name, 0) > 0
+        ]
+        negative = [
+            name for name in _NEGATIVE_BLOCKS if counts.get(name, 0) > 0
+        ]
+
+        if (len(matched) == len(signature.required)
+                and len(optional_matched) >= 2
+                and variant_source == "biome"):
+            confidence: Confidence = "high"
+        else:
+            confidence = "medium"
+
+        if negative:
+            downgrade: dict[str, Confidence] = {
+                "high": "medium", "medium": "low", "low": "low",
+            }
+            confidence = downgrade[confidence]
+
+        evidence = {
+            "required_matched": sorted(matched),
+            "required_missing": sorted(set(signature.required) - set(matched)),
+            "optional_matched": sorted(optional_matched),
+            "biome": biome,
+            "variant_source": variant_source,
+            "biome_match": variant_source == "biome",
+            "negative": sorted(negative),
+        }
+
+        instance = StructureInstance(
+            dimension=dimension,
+            key=signature.key,
+            name_zh=signature.name_zh,
+            structure_id=variant,
+            confidence=confidence,
+            chunks=len(cluster),
+            bounds=(min_x, min_y, min_z, max_x, max_y, max_z),
+            origin_chunk=(centroid_x >> 4, centroid_z >> 4),
+            anchor_counts=anchor_counts,
+            evidence=evidence,
+            chunk_list=sorted(cluster),
+        )
+        return instance, {}
+
+
+# ---------------------------------------------------------------------------
+# NBT 写回
+# ---------------------------------------------------------------------------
+def pack_chunk_coords(chunk_x: int, chunk_z: int) -> int:
+    """把区块坐标打包成 `References` 里的 64 位值：x 低 32 位、z 高 32 位"""
+    value = ((chunk_z & 0xFFFFFFFF) << 32) | (chunk_x & 0xFFFFFFFF)
+    if value >= 1 << 63:
+        value -= 1 << 64
+    return value
+
+
+def unpack_chunk_coords(value: int) -> tuple[int, int]:
+    raw = int(value) & 0xFFFFFFFFFFFFFFFF
+    chunk_x = raw & 0xFFFFFFFF
+    chunk_z = (raw >> 32) & 0xFFFFFFFF
+    if chunk_x >= 1 << 31:
+        chunk_x -= 1 << 32
+    if chunk_z >= 1 << 31:
+        chunk_z -= 1 << 32
+    return chunk_x, chunk_z
+
+
+def build_start_tag(
+    instance: StructureInstance, include_children: bool = True
+) -> dict[str, Any] | None:
+    """构造 `structures.starts.<id>` 的 compound
+
+    形状对齐真实 1.21.10 世界：`ChunkX` / `ChunkZ` / `references` /
+    `id` / `Children`。`Children` 里只有一个 jigsaw 片段，包围盒就是整
+    个结构的包围盒 —— 我们拿不到原版逐 piece 的布局。
+
+    `pool_element` 用 `minecraft:empty_pool_element`：真实世界里这里是
+    `single_pool_element` + 模板名，但我们并不知道原版用的是哪个模板，
+    写一个不存在的模板反而会让游戏在加载区块时找不到资源。空元素既能
+    让 `StructureStart` 正常反序列化，也不会触发任何模板查找。
+    """
+    if instance.structure_id is None:
+        return None
+
+    tag: dict[str, Any] = {
+        "ChunkX": nbt.Int(instance.origin_chunk[0]),
+        "ChunkZ": nbt.Int(instance.origin_chunk[1]),
+        "references": nbt.Int(len(instance.chunk_list)),
+        "id": nbt.String(instance.structure_id),
+    }
+    if not include_children:
+        return tag
+
+    min_x, min_y, min_z, max_x, max_y, max_z = instance.bounds
+    tag["Children"] = nbt.List(nbt.TAG_COMPOUND, [nbt.compound({
+        "BB": nbt.IntArray([min_x, min_y, min_z, max_x, max_y, max_z]),
+        "GD": nbt.Int(0),
+        "O": nbt.Int(-1),
+        "PosX": nbt.Int(min_x),
+        "PosY": nbt.Int(min_y),
+        "PosZ": nbt.Int(min_z),
+        "ground_level_delta": nbt.Int(0),
+        "id": nbt.String("minecraft:jigsaw"),
+        "junctions": nbt.List(nbt.TAG_COMPOUND, []),
+        "liquid_settings": nbt.String("ignore_waterlogging"),
+        "pool_element": nbt.compound({
+            "element_type": nbt.String("minecraft:empty_pool_element"),
+        }),
+        "rotation": nbt.String("NONE"),
+    })])
+    return tag
+
+
+def merge_structures_into_root(
+    root: dict[str, Any],
+    starts: dict[str, dict[str, Any]],
+    references: dict[str, list[int]],
+) -> bool:
+    """把结构数据合并进区块 NBT 根字典（就地修改）。
+
+    `starts` 按结构 ID 覆盖；`references` 按结构 ID 合并去重。
+    顺带修正历史 bug：老版本这里写的是裸 LongArray，真实格式是 Compound。
+    """
+    if not starts and not references:
+        return False
+
+    structures = root.get("structures")
+    if not isinstance(structures, dict):
+        structures = nbt.compound({})
+        root["structures"] = structures
+
+    changed = False
+
+    if starts:
+        bucket = structures.get("starts")
+        if not isinstance(bucket, dict):
+            bucket = nbt.compound({})
+            structures["starts"] = bucket
+        for name, tag in starts.items():
+            bucket[name] = nbt.compound(tag)
+            changed = True
+
+    if references:
+        bucket = structures.get("References")
+        if not isinstance(bucket, dict):
+            bucket = nbt.compound({})
+            structures["References"] = bucket
+        for name, longs in references.items():
+            existing = bucket.get(name)
+            merged: list[int] = list(existing) if isinstance(existing, list) else []
+            for value in longs:
+                if value not in merged:
+                    merged.append(value)
+            if merged != list(existing or []):
+                bucket[name] = nbt.LongArray(merged)
+                changed = True
+
+    return changed
+
+
+def write_plan(
+    instances: list[StructureInstance],
+    include_children: bool = True,
+) -> dict[tuple[str, int, int], tuple[dict[str, dict], dict[str, list[int]]]]:
+    """把实例摊平成「每个区块要写什么」的补丁计划。
+
+    * `starts` 只写进 origin 区块
+    * `References` 写进簇内每个区块（值是 origin 区块坐标）
+    * `include_children=False` 时只写 `ChunkX/ChunkZ/id/references`，
+      不写 `Children`（最保守的写法，游戏只会得到一个空 piece 列表）
+    """
+    plan: dict[tuple[str, int, int], tuple[dict[str, dict], dict[str, list[int]]]] = {}
+    for instance in instances:
+        if instance.structure_id is None or not instance.chunk_list:
+            continue
+        start = build_start_tag(instance, include_children=include_children)
+        if start is None:
+            continue
+        origin_long = pack_chunk_coords(*instance.origin_chunk)
+        origin_key = (instance.dimension, *instance.origin_chunk)
+        for chunk_x, chunk_z in instance.chunk_list:
+            key = (instance.dimension, chunk_x, chunk_z)
+            starts, references = plan.get(key, ({}, {}))
+            if key == origin_key:
+                starts[instance.structure_id] = start
+            references.setdefault(instance.structure_id, [])
+            if origin_long not in references[instance.structure_id]:
+                references[instance.structure_id].append(origin_long)
+            plan[key] = (starts, references)
+    return plan
+
+
+def summarize(instances: list[StructureInstance]) -> str:
+    """一行日志用的汇总"""
+    if not instances:
+        return "结构识别: 未发现可识别的结构"
+    counts: dict[str, int] = {}
+    for instance in instances:
+        counts[instance.name_zh] = counts.get(instance.name_zh, 0) + 1
+    parts = [f"{name}×{count}" for name, count in sorted(counts.items())]
+    return "结构识别: " + "、".join(parts)

@@ -52,6 +52,8 @@ SUITES = [
     ("SRV 解析（查询报文 / 响应解析 / 目标解析分支）", "srv_test.py"),
     ("1.21.11 兼容性（配置表 / 774 实体 / 地图图标 / 解压上限 / mcc）",
      "protocol_774_test.py"),
+    ("结构识别与回填（签名扫描 / 聚类 / structures.starts 对照真实世界）",
+     "structures_test.py"),
     ("打包与冻结路径测试（frozen 路径 / doctor 入口 / --version / CI 配置）",
      "packaging_test.py"),
     ("独立规范校验（对照真实 1.21.10 世界，不依赖项目代码）", "spec_validator.py"),

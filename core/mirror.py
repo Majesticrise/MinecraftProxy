@@ -63,6 +63,8 @@ class MirrorSession:
             block_map=server.block_map,
             allow_download=server.allow_download,
             mirror_mode=True,
+            structures=server.structures,
+            structures_nbt=server.structures_nbt,
         )
         self.extractor = ChunkExtractor(server.world_dir, debug=server.debug)
         self.parser.on_chunk_complete = self.extractor.save_chunk
@@ -198,6 +200,8 @@ class MirrorServer:
         block_map: str | None = None,
         allow_download: bool = True,
         max_sessions: int = 8,
+        structures: bool = True,
+        structures_nbt: str = "full",
     ):
         self.host = host
         self.port = port
@@ -206,6 +210,8 @@ class MirrorServer:
         self.block_map = block_map
         self.allow_download = allow_download
         self.max_sessions = max_sessions
+        self.structures = structures
+        self.structures_nbt = structures_nbt
         self.server: asyncio.Server | None = None
         self.sessions: list[MirrorSession] = []
         self._ever_connected = False

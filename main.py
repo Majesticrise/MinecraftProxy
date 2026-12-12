@@ -123,6 +123,18 @@ def build_parser():
     )
     parser.add_argument("--debug", action="store_true", help="启用调试日志")
     parser.add_argument(
+        "--no-structures",
+        action="store_true",
+        help="关闭结构识别（不写 structures.json，也不回填 structures.starts）",
+    )
+    parser.add_argument(
+        "--structures-nbt",
+        choices=("off", "starts", "full"),
+        default="full",
+        help="结构回填 NBT 的详细程度：off=不写，starts=只写起点，"
+             "full=连 Children 一起写 (默认: full)",
+    )
+    parser.add_argument(
         "--max-connections",
         type=int,
         default=8,
@@ -226,6 +238,8 @@ async def _run_mirror(args) -> int:
         block_map=args.block_map,
         allow_download=not args.no_download,
         max_sessions=max(1, args.max_connections),
+        structures=not args.no_structures,
+        structures_nbt=args.structures_nbt,
     )
 
     agent_jar = "mc-mirror-agent.jar"
@@ -371,6 +385,8 @@ async def run(argv=None):
         block_map=args.block_map,
         allow_download=not args.no_download,
         max_sessions=max(1, args.max_connections),
+        structures=not args.no_structures,
+        structures_nbt=args.structures_nbt,
     )
 
     # 优雅关闭：收到 SIGINT/SIGTERM 时取消 serve_forever，进入 finally 做收尾

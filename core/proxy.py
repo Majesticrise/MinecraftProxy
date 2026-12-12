@@ -63,6 +63,8 @@ class ClientSession:
         debug: bool = False,
         block_map: str | None = None,
         allow_download: bool = True,
+        structures: bool = True,
+        structures_nbt: str = "full",
     ):
         self.client_reader = client_reader
         self.client_writer = client_writer
@@ -73,6 +75,8 @@ class ClientSession:
         self.debug = debug
         self.block_map = block_map
         self.allow_download = allow_download
+        self.structures = structures
+        self.structures_nbt = structures_nbt
 
         self.server_reader: asyncio.StreamReader | None = None
         self.server_writer: asyncio.StreamWriter | None = None
@@ -82,6 +86,8 @@ class ClientSession:
             world_dir=world_dir,
             block_map=block_map,
             allow_download=allow_download,
+            structures=structures,
+            structures_nbt=structures_nbt,
         )
         self.chunk_extractor = ChunkExtractor(world_dir, debug=debug)
 
@@ -384,6 +390,8 @@ class MinecraftProxy:
         block_map: str | None = None,
         allow_download: bool = True,
         max_sessions: int = 8,
+        structures: bool = True,
+        structures_nbt: str = "full",
     ):
         self.local_host = local_host
         self.local_port = local_port
@@ -395,6 +403,8 @@ class MinecraftProxy:
         self.block_map = block_map
         self.allow_download = allow_download
         self.max_sessions = max_sessions
+        self.structures = structures
+        self.structures_nbt = structures_nbt
         self.server: asyncio.Server | None = None
         self.sessions: list[ClientSession] = []
 
@@ -424,6 +434,8 @@ class MinecraftProxy:
             self.world_dir, self.debug,
             block_map=self.block_map,
             allow_download=self.allow_download,
+            structures=self.structures,
+            structures_nbt=self.structures_nbt,
         )
         self.sessions.append(session)
         try:

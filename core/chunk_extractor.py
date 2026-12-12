@@ -24,6 +24,7 @@ from . import nbt
 from .chunk_format import patch_chunk_root_blocks, patch_chunk_root_light
 from .containers import container_entity_id
 from .logger import setup_logger
+from .structures import merge_structures_into_root
 
 logger = setup_logger(__name__)
 
@@ -869,6 +870,54 @@ class ChunkExtractor:
 
         return await self.anvil_writer.read_modify_write(
             chunk_x, chunk_z, dimension, mutate)
+
+    async def apply_structure_updates(
+        self,
+        dimension: Any,
+        chunk_x: int,
+        chunk_z: int,
+        starts: dict[str, dict],
+        references: dict[str, list[int]],
+    ) -> bool:
+        """把识别出的结构写进已落盘区块的 `structures` 标签（原子读改写）。
+
+        `starts` 只出现在结构起始区块；`references` 出现在结构覆盖的每个区块。
+        区块未落盘时返回 False（调用方跳过即可）。
+        """
+        if not starts and not references:
+            return True
+        if (dimension, chunk_x, chunk_z) not in self._saved_keys:
+            return False
+
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict):
+                return None
+            if not merge_structures_into_root(root, starts, references):
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate)
+
+    def write_structure_report(self, payload: dict[str, Any]) -> bool:
+        """写 `<world_dir>/structures.json`（临时文件 + 原子替换）"""
+        path = Path(self.world_dir) / "structures.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            logger.error(f"写入 structures.json 失败: {exc}")
+            return False
 
     async def update_block_entity(
         self,

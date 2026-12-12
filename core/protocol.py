@@ -16,10 +16,11 @@ import asyncio
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from . import nbt
+from . import __version__, nbt
 from .biome_registry import BiomeRegistry, build_biome_registry
 from .block_registry import (
     DEFAULT_DATA_VERSION,
@@ -60,6 +61,7 @@ from .packet_ids import (
     PROTOCOL_VERSION_NAMES,
     PacketIdResolver,
 )
+from .structures import StructureCollector, scan_chunk, summarize, write_plan
 
 logger = setup_logger(__name__)
 
@@ -260,6 +262,8 @@ class ProtocolParser:
         block_map: str | None = None,
         allow_download: bool = True,
         mirror_mode: bool = False,
+        structures: bool = True,
+        structures_nbt: str = "full",
     ):
         self.debug = debug
         self.state = ConnectionState.HANDSHAKE
@@ -289,6 +293,14 @@ class ProtocolParser:
         # 1.8 / 1.16 用内置数字 ID 表（握手时装载）；
         # 1.18+ 等 Registry Data 或 Join Game 的 Registry Codec 下发。
         self.biome_registry: BiomeRegistry = BiomeRegistry()
+
+        # 结构识别：服务器从不下发结构数据，只能按方块签名聚类推断后写回存档
+        self.structures_enabled = structures
+        # "off" 是字符串，但语义是「不回填」，不能直接用真假判断
+        self.structures_nbt = (
+            structures_nbt if structures_nbt in ("off", "starts", "full")
+            else "full")
+        self.structure_collector: StructureCollector | None = None
 
         # 当前维度的世界高度（由 Join Game / Respawn / Registry Data 决定）
         self.section_count: int = DEFAULT_SECTION_COUNT
@@ -1477,6 +1489,102 @@ class ProtocolParser:
         except Exception as exc:
             logger.debug(f"容器覆盖统计失败: {exc}")
 
+        # 结构识别收尾：聚类 -> 写 structures.json -> 回填 structures.starts
+        await self._finalize_structures(extractor)
+
+    def _dominant_biome(self, chunk: ParsedChunk) -> str | None:
+        """区块内出现最多的生物群系（用于结构变体判定）"""
+        registry = self.biome_registry
+        if not registry.loaded:
+            return None
+        counts: dict[str, int] = {}
+        for section in chunk.sections:
+            for biome_id in (section.biomes or []):
+                name = registry.name_for(biome_id, fallback="")
+                if name:
+                    counts[name] = counts.get(name, 0) + 1
+        if not counts:
+            return None
+        return max(counts, key=lambda name: counts[name])
+
+    async def _finalize_structures(self, extractor) -> None:
+        """结构识别收尾
+
+        服务器从不下发结构数据，所以这里靠「方块签名 + 聚类」推断，
+        再把结果写回存档的 `structures.starts` / `structures.References`。
+        识别不到就什么都不写（不伪造）。
+        """
+        collector = self.structure_collector
+        if collector is None:
+            return
+        try:
+            instances, unclassified = collector.finalize()
+        except Exception as exc:
+            logger.error(f"结构聚类失败: {exc}")
+            return
+        if not instances:
+            logger.info("结构识别: 未发现可确认的结构")
+            return
+
+        # 1) 回填 NBT
+        written_origins: set[tuple[str, int, int]] = set()
+        nbt_chunks = 0
+        plan: dict[tuple[str, int, int], tuple[dict, dict]] = {}
+        if self.structures_nbt != "off" and extractor is not None:
+            try:
+                plan = write_plan(
+                    instances,
+                    include_children=(self.structures_nbt == "full"))
+            except Exception as exc:
+                logger.error(f"结构 NBT 生成失败: {exc}")
+                plan = {}
+            for (dimension, chunk_x, chunk_z), (starts, references) in plan.items():
+                try:
+                    if await extractor.apply_structure_updates(
+                            dimension, chunk_x, chunk_z, starts, references):
+                        nbt_chunks += 1
+                        if starts:
+                            written_origins.add((dimension, chunk_x, chunk_z))
+                except Exception as exc:
+                    logger.debug(
+                        f"结构写盘失败 ({chunk_x}, {chunk_z}): {exc}")
+        for instance in instances:
+            instance.wrote_nbt = (
+                (instance.dimension, instance.origin_chunk[0],
+                 instance.origin_chunk[1]) in written_origins)
+            instance.nbt_mode = self.structures_nbt
+
+        # 2) 结构化报告
+        if extractor is not None:
+            dimensions: dict[str, list[dict[str, Any]]] = {}
+            for instance in instances:
+                dimensions.setdefault(instance.dimension, []).append(
+                    instance.to_json())
+            payload: dict[str, Any] = {
+                "version": __version__,
+                "generated_at": datetime.now().astimezone().isoformat(
+                    timespec="seconds"),
+                "note": "结构由客户端侧方块签名聚类推断，服务器从不下发结构数据",
+                "nbt_mode": self.structures_nbt,
+                "dimensions": dimensions,
+                "unclassified": unclassified,
+            }
+            try:
+                extractor.write_structure_report(payload)
+            except Exception as exc:
+                logger.error(f"结构报告写盘失败: {exc}")
+
+        # 3) 日志
+        logger.info(summarize(instances))
+        if self.structures_nbt != "off" and plan:
+            logger.info(
+                f"结构 NBT: 已回填 {nbt_chunks}/{len(plan)} 个区块"
+                f"（starts 模式={self.structures_nbt}）")
+        if unclassified:
+            logger.info(
+                f"未分类的可疑区域 {len(unclassified)} 处，"
+                f"详见 structures.json（未写入 starts）")
+
     async def _flush_pending_block_entities(self, extractor) -> None:
         """会话收尾：把还没等到区块重发的方块实体更新合并进已落盘区块"""
         pending = self.pending_block_entities
@@ -1573,6 +1681,22 @@ class ProtocolParser:
                     f"区块 ({parsed.x}, {parsed.z}) 合并 {applied} 格方块改动")
         for light in self.pending_light.get(key, []):
             apply_light_update(parsed.sections, light)
+
+        # 结构扫描：只记「签名方块」的坐标与计数，不做判定也不改区块。
+        # 必须在合并方块改动之后扫，否则刚放下的方块认不出来。
+        if self.structures_enabled:
+            if self.structure_collector is None:
+                self.structure_collector = StructureCollector(
+                    self.protocol_version, self.biome_registry)
+            try:
+                scan = scan_chunk(parsed, self.registry)
+                if scan:
+                    self.structure_collector.add_chunk(
+                        self.dimension_name, parsed.x, parsed.z, scan,
+                        self._dominant_biome(parsed))
+            except Exception as exc:
+                logger.debug(
+                    f"结构扫描失败 ({parsed.x}, {parsed.z}): {exc}")
 
         # 先 peek 不 pop：构建失败时更新必须保留，交给收尾补写
         pending = self.pending_block_entities.get(key, [])
