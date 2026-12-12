@@ -138,6 +138,10 @@ def build_level_dat(
     spawn_z: int = 0,
     last_played: int | None = None,
     seed: int = DEFAULT_WORLD_SEED,
+    time_of_day: int | None = None,
+    day_time_frozen: bool = False,
+    game_mode: int | None = None,
+    difficulty: int | None = None,
 ) -> bytes:
     """
     构建 level.dat 的字节内容（未压缩）。
@@ -147,6 +151,9 @@ def build_level_dat(
     以及 **`WorldGenSettings`**（含 `seed` 与 `dimensions`，缺失会导致
     游戏报 `No key dimensions / No key seed` 并拒绝加载）。
     `Version.Name` 由 `data_version` 推导，保证与 `DataVersion` 一致。
+
+    `time_of_day` / `game_mode` / `difficulty` 为 None 时使用默认值
+    （6000 / 创造 / 简单），否则沿用服务器实际下发值。
     """
     now = last_played if last_played is not None else int(time.time() * 1000)
     game_version = version_name_for_data_version(data_version)
@@ -161,9 +168,9 @@ def build_level_dat(
             "Snapshot": nbt.Byte(0),
         }),
         "LevelName": nbt.String(world_name),
-        "GameType": nbt.Int(1),          # 创造模式，便于查看
+        "GameType": nbt.Int(1 if game_mode is None else game_mode),  # 默认创造，便于查看
         "hardcore": nbt.Byte(0),
-        "Difficulty": nbt.Byte(1),
+        "Difficulty": nbt.Byte(1 if difficulty is None else difficulty),
         "DifficultyLocked": nbt.Byte(0),
         "allowCommands": nbt.Byte(1),
         "initialized": nbt.Byte(1),
@@ -171,14 +178,15 @@ def build_level_dat(
         "SpawnY": nbt.Int(spawn_y),
         "SpawnZ": nbt.Int(spawn_z),
         "Time": nbt.Long(0),
-        "DayTime": nbt.Long(6000),
+        "DayTime": nbt.Long(6000 if time_of_day is None else time_of_day),
         "LastPlayed": nbt.Long(now),
         "version": nbt.Int(19133),       # 旧字段，部分工具会读
         "clearWeatherTime": nbt.Int(0),
         "raining": nbt.Byte(0),
         "thundering": nbt.Byte(0),
         "GameRules": nbt.compound({
-            "doDaylightCycle": nbt.String("false"),
+            "doDaylightCycle": nbt.String(
+                "false" if day_time_frozen else "true"),
             "doMobSpawning": nbt.String("false"),
             "doWeatherCycle": nbt.String("false"),
             "keepInventory": nbt.String("true"),
@@ -212,6 +220,10 @@ def write_level_dat(
     data_version: int = 3955,
     overwrite: bool = False,
     spawn: tuple[int, int, int] | None = None,
+    time_of_day: int | None = None,
+    day_time_frozen: bool = False,
+    game_mode: int | None = None,
+    difficulty: int | None = None,
 ) -> bool:
     """
     把 level.dat 写入世界目录（gzip 压缩，与官方一致）。
@@ -229,6 +241,8 @@ def write_level_dat(
         raw = build_level_dat(
             world_name=world_name, data_version=data_version,
             spawn_x=spawn_x, spawn_y=spawn_y, spawn_z=spawn_z,
+            time_of_day=time_of_day, day_time_frozen=day_time_frozen,
+            game_mode=game_mode, difficulty=difficulty,
         )
         with gzip.open(path, "wb") as fh:
             fh.write(raw)
@@ -263,8 +277,17 @@ def ensure_world_metadata(
     world_name: str = "downloaded_world",
     data_version: int = 3955,
     spawn: tuple[int, int, int] | None = None,
+    time_of_day: int | None = None,
+    day_time_frozen: bool = False,
+    game_mode: int | None = None,
+    difficulty: int | None = None,
 ) -> None:
     """确保世界目录具备 level.dat / session.lock 等最小元数据"""
     Path(world_dir).mkdir(parents=True, exist_ok=True)
-    write_level_dat(world_dir, world_name=world_name, data_version=data_version, spawn=spawn)
+    write_level_dat(
+        world_dir, world_name=world_name, data_version=data_version,
+        spawn=spawn, time_of_day=time_of_day,
+        day_time_frozen=day_time_frozen,
+        game_mode=game_mode, difficulty=difficulty,
+    )
     write_session_lock(world_dir)

@@ -38,12 +38,17 @@ _HEALTH_INDEX = 9
 # 装备槽 -> Anvil 键（HandItems=[主手,副手], ArmorItems=[靴,腿,胸,头]）
 _EQUIPMENT_SLOTS = {0: "hand", 1: "offhand", 2: "feet", 3: "legs", 4: "chest", 5: "head"}
 
+# 相对移动包的位移单位：i16 / 4096 格（1/4096 方块）
+_DELTA_SCALE = 4096.0
+
 
 class EntityRecord:
-    __slots__ = ("type_name", "uuid_bytes", "x", "y", "z", "yaw", "pitch", "extra")
+    __slots__ = ("type_name", "uuid_bytes", "x", "y", "z", "yaw", "pitch",
+                 "motion", "extra")
 
     def __init__(self, type_name: str, uuid_bytes: bytes,
-                 x: float, y: float, z: float, yaw: float, pitch: float):
+                 x: float, y: float, z: float, yaw: float, pitch: float,
+                 motion: tuple[float, float, float] | None = None):
         self.type_name = type_name
         self.uuid_bytes = uuid_bytes
         self.x = x
@@ -51,6 +56,9 @@ class EntityRecord:
         self.z = z
         self.yaw = yaw
         self.pitch = pitch
+        # 最后一次已知速度（格/tick）。静止的矿车就是 (0,0,0)，
+        # 导出时直接写进 Motion，避免所有实体都塌成 0。
+        self.motion: tuple[float, float, float] = motion or (0.0, 0.0, 0.0)
         # 附加信息：equipment={槽键: 物品NBT}, health=float, frame_item=物品NBT
         self.extra: dict[str, Any] = {}
 
@@ -101,10 +109,10 @@ class EntityTracker:
             y = buf.read_double()
             z = buf.read_double()
             if variant == "velocity_first":
-                # 1.21.11+：velocity(lpVec3) 在角度之前
-                buf.read_varint()
-                buf.read_varint()
-                buf.read_varint()
+                # 1.21.11+：velocity(lpVec3) 在角度之前。LpVec3 不是 3 个
+                # VarInt——静止实体只占 1 字节 0x00，按 VarInt 读会把后面的
+                # 角度字节吃掉，导致实体被丢弃或朝向变成垃圾值。
+                motion = buf.read_lp_vec3()
                 pitch = buf.read_byte()
                 yaw = buf.read_byte()
                 buf.read_byte()    # 头部朝向
@@ -114,19 +122,23 @@ class EntityTracker:
                 yaw = buf.read_ubyte()
                 buf.read_ubyte()   # 头部朝向
                 buf.read_varint()  # 附加数据
-                buf.read_short()   # 速度
-                buf.read_short()
-                buf.read_short()
+                # 旧布局的速度是 3 个 Short，单位 1/8000 格每 tick
+                motion = (
+                    buf.read_short() / 8000.0,
+                    buf.read_short() / 8000.0,
+                    buf.read_short() / 8000.0,
+                )
             else:                  # compact（1.21.2 ~ 1.21.10）
                 pitch = buf.read_ubyte()
                 yaw = buf.read_ubyte()
+                motion = None
             if not buf.at_end():
                 return False
             type_name = entity_names.get(type_id)
             if not type_name:
                 return False  # 没有类型表就不写（写错实体比不写更糟）
             self._remember(eid, type_name, uid, x, y, z,
-                           yaw & 0xFF, pitch & 0xFF)
+                           yaw & 0xFF, pitch & 0xFF, motion=motion)
             return True
         except Exception:
             return False
@@ -243,6 +255,134 @@ class EntityTracker:
             return True
         except Exception:
             return False
+
+    def on_rel_entity_move(self, payload: bytes) -> bool:
+        """Rel Entity Move：eid, dX/dY/dZ(i16, 1/4096 格), onGround"""
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            dx = buf.read_short() / _DELTA_SCALE
+            dy = buf.read_short() / _DELTA_SCALE
+            dz = buf.read_short() / _DELTA_SCALE
+            buf.read_bool()            # onGround
+            if not buf.at_end():
+                return False
+            return self._apply_delta(eid, dx, dy, dz)
+        except Exception:
+            return False
+
+    def on_entity_move_look(self, payload: bytes) -> bool:
+        """Entity Move Look：eid, 3×i16 位移, yaw/pitch(i8), onGround"""
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            dx = buf.read_short() / _DELTA_SCALE
+            dy = buf.read_short() / _DELTA_SCALE
+            dz = buf.read_short() / _DELTA_SCALE
+            yaw = buf.read_ubyte()
+            pitch = buf.read_ubyte()
+            buf.read_bool()            # onGround
+            if not buf.at_end():
+                return False
+            return self._apply_delta(eid, dx, dy, dz, yaw, pitch)
+        except Exception:
+            return False
+
+    def on_entity_look(self, payload: bytes) -> bool:
+        """Entity Look：eid, yaw/pitch(i8), onGround"""
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            yaw = buf.read_ubyte()
+            pitch = buf.read_ubyte()
+            buf.read_bool()            # onGround
+            if not buf.at_end():
+                return False
+            return self._apply_delta(eid, 0.0, 0.0, 0.0, yaw, pitch)
+        except Exception:
+            return False
+
+    def on_vehicle_move(self, payload: bytes) -> bool:
+        """Vehicle Move：x/y/z(f64), yaw/pitch(f32)。
+
+        包体不带 entityId（作用于玩家正在骑乘的载具），因此无法可靠定位实体，
+        只做结构校验后忽略。
+        """
+        try:
+            buf = PacketBuffer(payload)
+            for _ in range(3):
+                buf.read_double()
+            buf.read_float()
+            buf.read_float()
+            return buf.at_end()
+        except Exception:
+            return False
+
+    def on_move_minecart(self, payload: bytes) -> bool:
+        """Move Minecart：eid + steps[]（每个 step 含 position/velocity/yaw/pitch/weight）。
+
+        取最后一个 step（最新状态）落到实体记录上。
+        """
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            count = buf.read_varint()
+            if not (0 <= count <= 4096):
+                return False
+            last = None
+            for _ in range(count):
+                position = (buf.read_float(), buf.read_float(), buf.read_float())
+                velocity = (buf.read_float(), buf.read_float(), buf.read_float())
+                yaw = buf.read_float()
+                pitch = buf.read_float()
+                buf.read_float()       # weight
+                last = (position, velocity, yaw, pitch)
+            if not buf.at_end() or last is None:
+                return False
+            (x, y, z), velocity, yaw, pitch = last
+            if not self._apply_delta(
+                    eid, x, y, z,
+                    int(round(yaw)) & 0xFF, int(round(pitch)) & 0xFF):
+                return False
+            entry = self._entities.get(eid)
+            if entry is not None:
+                entry[1].motion = velocity
+            return True
+        except Exception:
+            return False
+
+    def on_entity_velocity(self, payload: bytes) -> bool:
+        """Entity Velocity：eid + velocity(LpVec3)"""
+        try:
+            buf = PacketBuffer(payload)
+            eid = buf.read_varint()
+            velocity = buf.read_lp_vec3()
+            if not buf.at_end():
+                return False
+            entry = self._entities.get(eid)
+            if entry is None:
+                return False
+            entry[1].motion = velocity
+            return True
+        except Exception:
+            return False
+
+    def _apply_delta(self, eid: int, dx: float, dy: float, dz: float,
+                     yaw: int | None = None,
+                     pitch: int | None = None) -> bool:
+        """在实体当前坐标上叠加相对位移（相对包不带绝对坐标）"""
+        entry = self._entities.get(eid)
+        if entry is None:
+            return False
+        record = entry[1]
+        record.x += dx
+        record.y += dy
+        record.z += dz
+        if yaw is not None:
+            record.yaw = yaw
+        if pitch is not None:
+            record.pitch = pitch
+        return True
 
     def _update_position(self, eid: int, x: float, y: float, z: float,
                          yaw: float, pitch: float) -> None:
@@ -483,7 +623,8 @@ class EntityTracker:
 
     def _remember(self, eid: int, type_name: str, uid: bytes,
                   x: float, y: float, z: float, yaw: float, pitch: float,
-                  dimension: str | None = None) -> None:
+                  dimension: str | None = None,
+                  motion: tuple[float, float, float] | None = None) -> None:
         if type_name and ":" not in type_name:
             # 名称表里的值不带命名空间，写进现代实体 NBT 前补上
             type_name = "minecraft:" + type_name
@@ -492,7 +633,7 @@ class EntityTracker:
             self._entities.pop(oldest, None)
         dim = dimension if dimension is not None else self.dimension
         self._entities[eid] = (dim, EntityRecord(
-            type_name, uid, x, y, z, yaw, pitch))
+            type_name, uid, x, y, z, yaw, pitch, motion))
 
     # ------------------------------------------------------------------ 落盘
     async def flush(self, world_dir: str, data_version: int,
@@ -615,12 +756,15 @@ def _uuid_to_nbt_int_array(uuid_bytes: bytes) -> nbt.IntArray | None:
 
 
 def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
+    mx, my, mz = rec.motion
     entry: dict[str, Any] = {
         "id": nbt.String(rec.type_name),
         "Pos": nbt.List(nbt.TAG_DOUBLE, [nbt.Double(rec.x), nbt.Double(rec.y),
                                          nbt.Double(rec.z)]),
-        "Motion": nbt.List(nbt.TAG_DOUBLE, [nbt.Double(0.0), nbt.Double(0.0),
-                                            nbt.Double(0.0)]),
+        # 静止实体为 (0,0,0)；移动过的保留最后一次已知速度，
+        # 不再把所有实体一律写成 0
+        "Motion": nbt.List(nbt.TAG_DOUBLE, [nbt.Double(mx), nbt.Double(my),
+                                            nbt.Double(mz)]),
         "Rotation": nbt.List(nbt.TAG_FLOAT, [nbt.Float(rec.yaw * 360.0 / 256.0),
                                              nbt.Float(rec.pitch * 360.0 / 256.0)]),
     }

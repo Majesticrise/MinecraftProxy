@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from . import nbt
+from .chunk_format import patch_chunk_root_blocks, patch_chunk_root_light
 from .containers import container_entity_id
 from .logger import setup_logger
 
@@ -599,6 +600,9 @@ class ChunkExtractor:
         self.data_version: int = 3955
         # 玩家最后位置（写入 level.dat 出生点；None 用默认）
         self.spawn: tuple[int, int, int] | None = None
+        # 世界状态（协议层收尾时填入，透传给 level.dat）：
+        # time_of_day / day_time_frozen / game_mode / difficulty
+        self.world_state: dict[str, Any] = {}
         # 已捕获的容器数量（统计展示用）
         self.containers_captured: int = 0
         # 已捕获的容器内容「持久补丁」：
@@ -803,6 +807,69 @@ class ChunkExtractor:
         return await self.anvil_writer.read_modify_write(
             chunk_x, chunk_z, dimension, mutate)
 
+    async def apply_block_changes(
+        self,
+        dimension: Any,
+        chunk_x: int,
+        chunk_z: int,
+        changes: dict[tuple[int, int, int], int],
+        registry: Any = None,
+    ) -> bool:
+        """把单方块改动合并进已落盘的区块（原子读改写）。
+
+        `changes` 的键是世界坐标 `(x, y, z)`，值是全局方块状态 ID。
+        区块尚未落盘时返回 False，由调用方暂存到下次该区块发出时再合并。
+        """
+        if not changes:
+            return True
+        if (dimension, chunk_x, chunk_z) not in self._saved_keys:
+            return False
+
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict):
+                return None
+            if not patch_chunk_root_blocks(root, changes, registry):
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate)
+
+    async def apply_light_updates(
+        self,
+        dimension: Any,
+        chunk_x: int,
+        chunk_z: int,
+        updates: list[Any],
+    ) -> bool:
+        """把独立光照更新合并进已落盘的区块（按到达顺序应用）。"""
+        if not updates:
+            return True
+        if (dimension, chunk_x, chunk_z) not in self._saved_keys:
+            return False
+
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict):
+                return None
+            changed = False
+            for light in updates:
+                if patch_chunk_root_light(root, light):
+                    changed = True
+            if not changed:
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate)
+
     async def update_block_entity(
         self,
         dimension: Any,
@@ -928,6 +995,7 @@ class ChunkExtractor:
                 world_name=self.world_dir.name or "downloaded_world",
                 data_version=self.data_version,
                 spawn=self.spawn,
+                **self.world_state,
             )
         if self.containers_captured:
             logger.info(f"容器内容: 已捕获 {self.containers_captured} 个")

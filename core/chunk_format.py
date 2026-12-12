@@ -522,6 +522,19 @@ def _apply_light(sections: list[ChunkSection], light: dict[str, Any]) -> None:
             block_cursor += 1
 
 
+def apply_light_update(sections: list[ChunkSection], light: Any) -> None:
+    """把 ParsedLight（或等价 dict）应用到内存里的 section 列表"""
+    if isinstance(light, dict):
+        _apply_light(sections, light)
+        return
+    _apply_light(sections, {
+        "sky_light_mask": getattr(light, "sky_light_mask", None) or [],
+        "block_light_mask": getattr(light, "block_light_mask", None) or [],
+        "sky_light": getattr(light, "sky_light", None) or [],
+        "block_light": getattr(light, "block_light", None) or [],
+    })
+
+
 def parse_chunk_data_packet(
     payload: bytes,
     section_count: int = DEFAULT_SECTIONS,
@@ -1648,6 +1661,259 @@ def _build_palette_entry(registry: Any, state_id: int) -> Any:
             note_unknown(state_id)
     # 降级：无法解析时使用空气，至少保证文件可被加载
     return nbt.compound({"Name": nbt.String("minecraft:air")})
+
+
+# --------------------------------------------------------------------------
+# 区块增量补丁（单方块改动 / 独立光照）
+#
+# 服务器在区块发出之后只用 Block Change / Multi Block Change / Update Light
+# 做增量更新。不做这一步的话，导出的是「区块首次下发那一刻」的状态：玩家
+# 拉杆、放红石、拆方块之后导出的世界仍是旧样子。
+# --------------------------------------------------------------------------
+def _state_key(registry: Any, state_id: int) -> tuple[str, tuple] | None:
+    """全局状态 ID -> 可比较的调色板键（名称 + 排序后的属性）"""
+    if registry is None or not getattr(registry, "loaded", False):
+        return None
+    state = registry.name_for(state_id)
+    if state is None:
+        return None
+    properties = getattr(state, "properties", None) or {}
+    return (state.name, tuple(sorted(properties.items())))
+
+
+def _palette_entry_key(entry: Any) -> tuple[str, tuple] | None:
+    """调色板项（Name + Properties）-> 可比较键"""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("Name")
+    if not isinstance(name, str):
+        return None
+    properties = entry.get("Properties")
+    if isinstance(properties, dict):
+        pairs = tuple(sorted((str(k), str(v)) for k, v in properties.items()))
+    else:
+        pairs = ()
+    return (name, pairs)
+
+
+def _unpack_values(longs: Any, bits: int, count: int) -> list[int]:
+    """把 Long 数组按位宽解包（`_pack_values` 的逆运算）"""
+    if bits <= 0 or not longs:
+        return [0] * count
+    entries_per_long = 64 // bits
+    mask = (1 << bits) - 1
+    out: list[int] = []
+    for raw in longs:
+        value = int(raw) & 0xFFFFFFFFFFFFFFFF
+        for slot in range(entries_per_long):
+            if len(out) >= count:
+                return out
+            out.append((value >> (slot * bits)) & mask)
+    while len(out) < count:
+        out.append(0)
+    return out
+
+
+def apply_block_changes_to_chunk(
+    chunk: ParsedChunk,
+    changes: dict[tuple[int, int, int], int],
+    min_section_y: int | None = None,
+) -> int:
+    """把单方块改动写进内存里的 ParsedChunk（区块尚未落盘时用）。
+
+    `changes` 的键是世界坐标 `(x, y, z)`，值是全局方块状态 ID。
+    返回实际应用的条数。
+    """
+    if not changes:
+        return 0
+    base = chunk.min_section_y if min_section_y is None else min_section_y
+    applied = 0
+    for (x, y, z), state_id in changes.items():
+        section_index = (y >> 4) - base
+        if section_index < 0 or section_index >= len(chunk.sections):
+            continue
+        section = chunk.sections[section_index]
+        local = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+        if local >= SECTION_BLOCK_COUNT:
+            continue
+
+        if section.block_single is not None:
+            # 单值节无法只改一格：先展开成完整调色板
+            section.block_states = [section.block_single] * SECTION_BLOCK_COUNT
+            section.block_palette = [section.block_single]
+            section.block_single = None
+            section.block_bits = 4
+
+        if section.block_palette:
+            # 调色板模式：block_states 存的是调色板下标
+            try:
+                index = section.block_palette.index(state_id)
+            except ValueError:
+                section.block_palette.append(state_id)
+                index = len(section.block_palette) - 1
+            if len(section.block_states) < SECTION_BLOCK_COUNT:
+                section.block_states = list(section.block_states) + [0] * (
+                    SECTION_BLOCK_COUNT - len(section.block_states))
+            section.block_states[local] = index
+            applied += 1
+        else:
+            # 直接模式：block_states 存的是状态 ID 本身，位宽不足就抬高位宽
+            if state_id >= (1 << max(4, section.block_bits)):
+                section.block_bits = max(section.block_bits,
+                                         max(4, state_id.bit_length()))
+            if len(section.block_states) < SECTION_BLOCK_COUNT:
+                section.block_states = list(section.block_states) + [0] * (
+                    SECTION_BLOCK_COUNT - len(section.block_states))
+            section.block_states[local] = state_id
+            applied += 1
+    return applied
+
+
+def patch_chunk_root_blocks(
+    root: dict[str, Any],
+    changes: dict[tuple[int, int, int], int],
+    registry: Any,
+) -> bool:
+    """在**已落盘**的区块 NBT 上打单方块补丁（就地修改 `root`）。
+
+    与 `apply_block_changes_to_chunk` 的区别：这里只能拿到磁盘上的
+    `palette` + `data`（LongArray），需要先解包、改值、必要时扩调色板再重打包。
+    返回是否有改动。
+    """
+    if not changes:
+        return False
+    sections = root.get("sections")
+    if not isinstance(sections, list):
+        return False
+
+    # 节 Y -> 节 compound（磁盘上的 section 一定带 "Y"）
+    by_y: dict[int, dict[str, Any]] = {}
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        y_value = section.get("Y")
+        if isinstance(y_value, (int, float)):
+            by_y[int(y_value)] = section
+    if not by_y:
+        return False
+
+    changed = False
+    for (x, y, z), state_id in changes.items():
+        section = by_y.get(y >> 4)
+        if section is None:
+            # 磁盘上的区块缺这一节（旧版导出/模组高度）：补建一个空气节，
+            # 否则玩家在空节里放的红石会被静默丢弃
+            section = nbt.compound({
+                "Y": nbt.Byte(y >> 4),
+                "block_states": nbt.compound({
+                    "palette": nbt.List(nbt.TAG_COMPOUND, [
+                        nbt.compound({"Name": nbt.String("minecraft:air")})]),
+                }),
+                "biomes": nbt.compound({
+                    "palette": nbt.List(nbt.TAG_STRING,
+                                        [nbt.String(PLACEHOLDER_BIOME)]),
+                }),
+            })
+            sections.append(section)
+            by_y[y >> 4] = section
+        key = _state_key(registry, state_id)
+        if key is None:
+            continue        # 注册表查不到：不写（写错方块比不写更糟）
+        local = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+        states = section.get("block_states")
+        if not isinstance(states, dict):
+            continue
+
+        palette = states.get("palette")
+        palette = list(palette) if isinstance(palette, list) else []
+        keys = [_palette_entry_key(entry) for entry in palette]
+        old_len = len(palette)
+
+        appended = False
+        if key in keys:
+            index = keys.index(key)
+        else:
+            palette.append(_build_palette_entry(registry, state_id))
+            keys.append(key)
+            index = len(palette) - 1
+            appended = True
+
+        if old_len == 1 and not appended:
+            # 单值节且没变：保持单值形式，不需要 data
+            states["palette"] = nbt.List(nbt.TAG_COMPOUND, palette)
+            states.pop("data", None)
+            changed = True
+            continue
+
+        # 解包 -> 改一格 -> 按新位宽重打包（调色板变长时位宽可能变大）
+        old_bits = _bits_for_palette(old_len, 4) if old_len > 1 else 0
+        new_bits = _bits_for_palette(len(palette), 4)
+        data = states.get("data")
+        values = (_unpack_values(data, old_bits, SECTION_BLOCK_COUNT)
+                  if old_bits > 0 and isinstance(data, list) and data
+                  else [0] * SECTION_BLOCK_COUNT)
+        values[local] = index
+        states["palette"] = nbt.List(nbt.TAG_COMPOUND, palette)
+        if new_bits == 0:
+            states.pop("data", None)
+        else:
+            states["data"] = nbt.LongArray(
+                _pack_values(values, new_bits, SECTION_BLOCK_COUNT))
+        changed = True
+    return changed
+
+
+def patch_chunk_root_light(
+    root: dict[str, Any],
+    light: Any,
+) -> bool:
+    """把独立 `Update Light` 包的光照合并进已落盘的区块 NBT。"""
+    if light is None:
+        return False
+    sections = root.get("sections")
+    if not isinstance(sections, list):
+        return False
+
+    # 掩码位 = 节在「世界高度内」的序号 + 1；用磁盘上的 "Y" 反推序号，
+    # 比依赖列表顺序更稳（旧版导出可能缺省某些节）
+    base_y = 0
+    if sections and isinstance(sections[0], dict):
+        first_y = sections[0].get("Y")
+        if isinstance(first_y, (int, float)):
+            base_y = int(first_y)
+
+    def bit_set(mask: list[int], bit: int) -> bool:
+        index = bit // 64
+        if index < 0 or index >= len(mask):
+            return False
+        return bool((mask[index] >> (bit % 64)) & 1)
+
+    sky_mask = getattr(light, "sky_light_mask", None) or []
+    block_mask = getattr(light, "block_light_mask", None) or []
+    sky_arrays = getattr(light, "sky_light", None) or []
+    block_arrays = getattr(light, "block_light", None) or []
+
+    changed = False
+    sky_cursor = 0
+    block_cursor = 0
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        y_value = section.get("Y")
+        if not isinstance(y_value, (int, float)):
+            continue
+        bit = int(y_value) - base_y + 1
+        if bit_set(sky_mask, bit):
+            if sky_cursor < len(sky_arrays):
+                section["SkyLight"] = nbt.ByteArray(bytes(sky_arrays[sky_cursor]))
+                changed = True
+            sky_cursor += 1
+        if bit_set(block_mask, bit):
+            if block_cursor < len(block_arrays):
+                section["BlockLight"] = nbt.ByteArray(bytes(block_arrays[block_cursor]))
+                changed = True
+            block_cursor += 1
+    return changed
 
 
 def _build_block_states(section: ChunkSection, registry: Any) -> dict[str, Any]:

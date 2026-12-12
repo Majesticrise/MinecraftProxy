@@ -10,11 +10,36 @@ Minecraft 协议基础数据类型读取工具
 
 from __future__ import annotations
 
+import math
 import struct
 import uuid as _uuid
 
 # 缓冲区可以是 bytes / bytearray / memoryview
 BufferLike = bytes | bytearray | memoryview
+
+# ---------------------------------------------------------------------- LpVec3
+# 低精度向量（Spawn Entity / Set Entity Velocity 用）。数据源：
+# https://minecraft.wiki/w/Java_Edition_protocol/Data_types#LpVec3
+#   * 三轴绝对值都 < 1/32766 时，整段只编码为单字节 0x00（静止实体）；
+#   * 否则 6 字节：b1、b2、4 字节大端 int，若 b1 的 0x04 位置位再跟一个
+#     VarInt 表示 scale >> 2。
+# 三轴各 15 位（X 在 bit3、Y 在 bit18、Z 在 bit33），低 2 位是 scale，
+# bit2 是续接标志。
+LP_MAX_QUANTIZED_VALUE = 32766.0
+LP_CONTINUATION_FLAG = 0x04
+LP_SCALE_BITS = 0x03
+
+
+def _lp_unpack(value: int) -> float:
+    """把一个 15 位打包值还原成 [-1, 1] 区间内的 double"""
+    return (min(value & 0x7FFF, int(LP_MAX_QUANTIZED_VALUE))
+            * 2.0 / LP_MAX_QUANTIZED_VALUE - 1.0)
+
+
+def _lp_pack(value: float) -> int:
+    """把 [-1, 1] 区间内的 double 打包成 15 位整数（Java Math.round 语义）"""
+    scaled = (value * 0.5 + 0.5) * LP_MAX_QUANTIZED_VALUE
+    return max(0, min(int(math.floor(scaled + 0.5)), int(LP_MAX_QUANTIZED_VALUE)))
 
 
 class BufferError(Exception):
@@ -155,6 +180,29 @@ class PacketBuffer:
     def read_rest(self) -> bytes:
         return self._take(self.remaining)
 
+    def read_lp_vec3(self) -> tuple[float, float, float]:
+        """读取 LpVec3：静止向量只占 1 字节，运动向量占 6~9 字节。
+
+        注意**不能**按「3 个 VarInt」理解——那会把静止实体的 0x00 之后的
+        角度字节一起吃进去，导致实体被丢弃或朝向变成垃圾值。
+        """
+        first = self.read_ubyte()
+        if first == 0:
+            return 0.0, 0.0, 0.0
+        second = self.read_ubyte()
+        word = self.read_uint()
+        packed = (word << 16) | (second << 8) | first
+        scale = first & LP_SCALE_BITS
+        if first & LP_CONTINUATION_FLAG:
+            # scale 的其余位在后续 VarInt 里（左移 2 位补回低两位）
+            scale |= (self.read_varint() & 0xFFFFFFFF) << 2
+        scale_d = float(scale)
+        return (
+            _lp_unpack(packed >> 3) * scale_d,
+            _lp_unpack(packed >> 18) * scale_d,
+            _lp_unpack(packed >> 33) * scale_d,
+        )
+
 
 def read_varint_bytes(data, offset: int = 0) -> tuple[int, int]:
     """轻量级 VarInt 读取，返回 (值, 消耗字节数)。失败返回 (-1, 0)。"""
@@ -187,3 +235,27 @@ def write_varint(value: int) -> bytes:
 def write_string(text: str) -> bytes:
     raw = text.encode("utf-8")
     return write_varint(len(raw)) + raw
+
+
+def write_lp_vec3(vec: tuple[float, float, float]) -> bytes:
+    """编码 LpVec3（供测试与回环校验使用）。
+
+    与 `PacketBuffer.read_lp_vec3` 严格互逆；静止向量输出单字节 0x00。
+    """
+    x, y, z = vec
+    max_coordinate = max(abs(x), abs(y), abs(z))
+    if math.isnan(max_coordinate) or max_coordinate < 1.0 / LP_MAX_QUANTIZED_VALUE:
+        return b"\x00"
+    scale = int(math.ceil(max_coordinate))
+    need_continuation = (scale & LP_SCALE_BITS) != scale
+    packed_scale = ((scale & LP_SCALE_BITS) | LP_CONTINUATION_FLAG
+                    if need_continuation else scale)
+    packed = (packed_scale
+              | (_lp_pack(x / scale) << 3)
+              | (_lp_pack(y / scale) << 18)
+              | (_lp_pack(z / scale) << 33))
+    out = bytes((packed & 0xFF, (packed >> 8) & 0xFF))
+    out += struct.pack(">I", (packed >> 16) & 0xFFFFFFFF)
+    if need_continuation:
+        out += write_varint(scale >> 2)
+    return out

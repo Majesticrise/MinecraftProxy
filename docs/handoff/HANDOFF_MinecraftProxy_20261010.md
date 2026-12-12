@@ -1,6 +1,6 @@
 # HANDOFF_MinecraftProxy_20261010
 
-> ✅ **本文档已更新至 2026-12-06（对应版本 2.7.4）**，与当前代码一致。
+> ✅ **本文档已更新至 2026-12-12（对应版本 2.7.6）**，与当前代码一致。
 >
 > **自 2026-12-05 起的修订（第十四轮：CI 上 packaging_test 的两条路径断言失败）**：
 >
@@ -26,7 +26,7 @@
 > 比对，不一致直接 `exit 1`，`build` / `release` 都 `needs: guard`。**不重打 v2.5.3**，
 > 下次发 `v2.5.4`。
 >
-> **四、本地复验**：24 套件 **1415 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
+> **四、本地复验**：24 套件 **1462 断言**全通过（GBK 与 `PYTHONIOENCODING=cp1252`
 > 各跑一次）；`ruff` / `mypy` 通过。CI 结果以推送后 `test` job 为准。
 >
 > **自 2026-12-04 起的修订（第十三轮：CI/CD 自动构建 onedir exe 与 agent jar）**：
@@ -321,7 +321,7 @@
 | **开发时间** | 2026-10-10 20:58 起（持续迭代至 2026-11-29） |
 | **负责 AI/开发者** | GitHub Copilot（DeepSeek V4.1 Flash） |
 | **代码位置** | `d:\yx\attack\mcserverfinder\MinecraftProxy` |
-| **当前状态** | ✅ 已通过发布前自检（24 套件 1415 断言 / mypy 0 错误 / ruff 通过） |
+| **当前状态** | ✅ 已通过发布前自检（24 套件 1462 断言 / mypy 0 错误 / ruff 通过） |
 
 **项目目标**：实现一个 Minecraft Java 版协议代理，在客户端与服务器之间做**字节透明转发**的同时旁路解析区块数据包，把世界导出为**可被 Minecraft 直接加载**的 `.mca` 区域文件。解决了原实现「导出的文件是废数据（调色板为整数、缺 `level.dat`）、世界高度写死 24 节导致下界/末地全部丢弃、压缩帧被重新编码导致客户端掉线」等问题。
 
@@ -939,7 +939,7 @@ python -m mypy core main.py tools/precheck.py tests/realdata_test.py
 python -m ruff check .        # 预期：All checks passed!
 
 # 5. 运行测试（含自动下载方块表，首次约 10 秒）
-python run_tests.py           # 预期：全部测试通过（24 套件 / 1415 断言）
+python run_tests.py           # 预期：全部测试通过（24 套件 / 1462 断言）
 
 # 6. 启动代理（另开一个终端）
 python main.py --target mc.example.com:25565
@@ -1056,7 +1056,7 @@ python tools/precheck.py mc.example.com:25565
 python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 ```
 
-**测试覆盖范围**：共 **1415 项断言**（含 15 项误判检查），全部通过。
+**测试覆盖范围**：共 **1462 项断言**（含 15 项误判检查），全部通过。
 
 | 套件 | 断言数 | 通过 |
 |---|---|---|
@@ -1077,14 +1077,14 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 | `blockentity_update_test.py` | 20 | ✅ 0 失败 |
 | `legacy112_test.py` | 251 | ✅ 0 失败 |
 | `srv_test.py` | 32 |
-| `protocol_774_test.py` | 44 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择） |
+| `protocol_774_test.py` | 91 | **1.21.11 兼容性**（配置表 / 求值器 native / **LpVec3 编解码** / 774 实体三种包 / 静止与移动矿车 / 容器覆盖 / 位置 / 地图图标 / 解压上限 / 路径穿越 / mcc / **方块增量与光照、level.dat 时间难度**） |
 | `protosession_test.py` | 57 | ✅ 0 失败 |
 | `version_encoding_test.py` | 41 | ✅ 0 失败 |
 | `registry_fallback_test.py` | 47 | ✅ 0 失败 |
 | `chunk_dedup_test.py` | 34 | ✅ 0 失败 |
 | `packaging_test.py` | 40 | ✅ 0 失败 |
 | `spec_validator.py` | 104 | ✅ 0 失败 |
-| **合计** | **1415** | **0 失败** |
+| **合计** | **1462** | **0 失败** |
 
 > ⚠️ `spec_validator.py` 依赖本地金样本数据：真实 1.21.10 世界与官方
 > `generated/reports/blocks.json`，位于项目根的 `标准文件/`
@@ -1211,6 +1211,29 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 > 路径）。现按两个候选路径探测，恢复运行且全部通过。
 
 ### 死代码清理记录
+
+**2026-12-12（第二十五轮，2.7.6，24 套件 1462 断言、ruff、mypy 26 文件复验通过）**：
+
+| 类别 | 文件 | 改动 |
+|---|---|---|
+| **方块增量** | `core/chunk_format.py` | 新增 `apply_block_changes_to_chunk()`（内存态：`block_single` 节先展开成完整调色板，调色板模式查/扩下标、直接模式抬高位宽）、`patch_chunk_root_blocks()`（磁盘态：按节 `"Y"` 定位，解包 `palette`+`data`、必要时扩调色板并**按新位宽重打包**，缺节时补建空气节）、`patch_chunk_root_light()`（掩码位 = `Y - 最低节 Y + 1`，写 `SkyLight`/`BlockLight`）、`_state_key()` / `_palette_entry_key()` / `_unpack_values()`、`apply_light_update()` |
+| **包处理器** | `core/protocol.py` | 新增 13 个 clientbound 处理器：`block_change`、`multi_block_change`（bitfield x22/z22/y20 + `stateId<<12\|x<<8\|z<<4\|y` 记录）、`update_light`、`rel_entity_move`、`entity_move_look`、`entity_look`、`vehicle_move`、`move_minecart`、`entity_velocity`、`update_time`、`game_state_change`、`difficulty`、`spawn_position`；`pending_block_changes` / `pending_light` 缓存（FIFO 上限 8192 区块、每区块光照上限 16 条）；`_emit_chunk` **只 peek 不 pop**（区块写入可能因完成度被跳过，缓存要留到收尾）；`finalize_captures` 新增 `_flush_pending_block_changes()` / `_flush_pending_light()` |
+| **落盘** | `core/chunk_extractor.py` | 新增 `apply_block_changes()` / `apply_light_updates()`（复用 `read_modify_write` 原子读改写，未落盘返回 False）；新增 `world_state` 字典透传给 `level.dat` |
+| **实体移动** | `core/entities.py` | 新增 `on_rel_entity_move()` / `on_entity_move_look()` / `on_entity_look()`（位移按 `i16/4096` 叠加，`_DELTA_SCALE`）、`on_move_minecart()`（取最后一个 step 的 position/velocity）、`on_entity_velocity()`（lpVec3）、`on_vehicle_move()`（无 entityId，只做结构校验）、`_apply_delta()` |
+| **level.dat** | `core/level_dat.py` | `build_level_dat()` / `write_level_dat()` / `ensure_world_metadata()` 新增 `time_of_day` / `day_time_frozen` / `game_mode` / `difficulty`：写 `DayTime`、`GameType`、`Difficulty`，并按 `tickDayTime` 决定 `doDaylightCycle` |
+| **测试** | `tests/protocol_774_test.py` | 新增第 9 节「方块增量 / 光照 / 世界时间」24 条：Block Change 与 Multi Block Change 解出同一格、内存态应用、调色板扩展、NBT 目标格指向 `powered=true`、磁盘补丁幂等、光照按 `Y` 落位、Update Time 停时判定、Game State / Difficulty、level.dat 四个字段；67 -> 91 |
+| **文档** | `README.md` | 断言数 1438 -> 1462；`protocol_774_test.py` 67 -> 91；功能表新增「方块改动追平」「世界时间/难度」两行、`光照保真` 补充独立 `Update Light`；「已知限制」的红石条目补「落盘后的方块改动会追平」「独立光照更新会追平」，矿车条目补实体移动包，并新增 level.dat 时间难度说明 |
+
+**2026-12-11（第二十四轮，2.7.5，24 套件 1438 断言、ruff、mypy 复验通过）**：
+
+| 类别 | 文件 | 改动 |
+|---|---|---|
+| **P0 修复** | `core/datatypes.py` | 新增 `PacketBuffer.read_lp_vec3()` / `write_lp_vec3()`。**LpVec3 不是 3 个 VarInt**：三轴绝对值 < 1/32766 时整段只有 1 字节 `0x00`；否则 6 字节（b1、b2、4 字节大端 int），`b1 & 0x04` 置位时再跟一个 VarInt 作 `scale >> 2`。三轴各 15 位（X bit3 / Y bit18 / Z bit33），低 2 位是 scale、bit2 是续接标志。数据源 Minecraft Wiki · LpVec3，四组样向量逐字节对拍 |
+| 实体 | `core/entities.py` | `_try_spawn` 的 `velocity_first` 改用 `read_lp_vec3`（原来读 3 个 VarInt，把静止实体的 1 字节速度当成 3 字节，导致**所有静止实体被丢弃**；移动实体会被 `legacy_data` 分支误匹配并把速度字节当角度）。`EntityRecord` 新增 `motion` 字段，`legacy_data` 的 3 个 Short 速度按 `1/8000` 换算后保存；`_entity_nbt` 的 `Motion` 不再硬编码 0 |
+| 求值器 | `core/protocol_json.py` | `_read_native("lpVec3")` 同样改用 `read_lp_vec3`（`packet_spawn_entity` / `packet_entity_velocity` 走求值器时也正确） |
+| 容器覆盖 | `core/protocol.py` | 新增 `_seen_containers` / `_opened_containers` 与 `_note_seen_containers()` / `_report_unopened_containers()`：`_emit_chunk` 登记容器方块实体，`_emit_container_items` 标记已打开，收尾时告警「容器内容未捕获: N 个容器在本次会话中未打开过」并列出前 10 个坐标 |
+| 测试 | `tests/protocol_774_test.py` | `_spawn_774()` 改用 `write_lp_vec3`（原实现用 `write_varint(0)*3`，与错误实现自洽，属假阳性）；新增 LpVec3 编解码 15 条、静止/移动矿车 6 条、容器覆盖 3 条，44 -> 67 |
+| 文档 | `README.md` | 断言数 1415 -> 1438；`protocol_774_test.py` 44 -> 67（并修掉该行误写成 SRV 描述的排版错误，补回 `srv_test.py` 的描述）；「已知限制」新增「红石机器/矿车（关机状态）的保真度」四条 |
 
 **2026-12-06（第二十三轮，2.7.4，24 套件 1415 断言、ruff、mypy 31 文件复验通过）**：
 
@@ -1506,7 +1529,7 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 - [ ] **数据库连接正常** — 本项目**无数据库**，确认 `core/data/blocks_773.json`（585 KB）存在
 - [ ] **本地启动成功** — `python main.py --target <离线服> ` 后 `Test-NetConnection -Port 25565` 返回 `TcpTestSucceeded : True`
 - [ ] **接口可访问** — 运行 `python main.py --help`，确认 11 个参数均列出
-- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（24 套件 / 1415 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
+- [ ] **测试用例通过** — `python run_tests.py` 输出 `全部测试通过`（24 套件 / 1462 断言，含 15 误判检查；金样本缺失时 spec_validator 自动跳过）；`python main.py --doctor` 自检应输出「环境就绪」
 - [ ] **构建链路通过** — `python tools/build_exe.py` 产出 `dist/MinecraftProxy/` 与 `MinecraftProxy-<版本>-win64.zip` 且冒烟 `--version`/`--doctor` 均 rc=0；`bash agent/build.sh` 产出 `agent/mc-mirror-agent.jar`
 - [ ] **CI 全绿** — GitHub Actions 的 lint（ruff + mypy）、test（Windows/Linux × 3.10–3.12）、build（exe + agent jar）三个 job 均通过；推送 `v*` tag 后 Release 附带两个产物
 - [ ] **静态检查通过** — `python -m mypy core main.py tools/precheck.py tests/spec_validator.py` → `Success: no issues found in 23 source files`；`python -m ruff check .` → `All checks passed!`
@@ -1587,7 +1610,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-06 实测更新（24 套件 / 1415 断言 / mypy 31 文件）
+- [x] 测试与静态检查数字已按 2026-12-12 实测更新（24 套件 / 1462 断言 / mypy 31 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

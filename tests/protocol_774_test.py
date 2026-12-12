@@ -38,7 +38,11 @@ from core.chunk_extractor import (  # noqa: E402
 )
 from core.containers import _build_item  # noqa: E402
 from core.data_tables import _candidate_dirs  # noqa: E402
-from core.datatypes import PacketBuffer, write_varint  # noqa: E402
+from core.datatypes import (  # noqa: E402
+    PacketBuffer,
+    write_lp_vec3,
+    write_varint,
+)
 from core.dns_srv import parse_response  # noqa: E402
 from core.entities import EntityTracker  # noqa: E402
 from core.maps import MapCollector  # noqa: E402
@@ -144,10 +148,12 @@ def test_native_types():
 # ---------------------------------------------------------------------------
 # 3. 774 实体线格式
 # ---------------------------------------------------------------------------
-def _spawn_774(eid, type_id, x, y, z, yaw=-90, pitch=10, uid=bytes(range(16))):
+def _spawn_774(eid, type_id, x, y, z, yaw=-90, pitch=10, uid=bytes(range(16)),
+               velocity=(0.0, 0.0, 0.0)):
+    """真实 1.21.11 Spawn Entity：velocity 是 LpVec3（静止时仅 1 字节 0x00）"""
     return (write_varint(eid) + uid + write_varint(type_id)
             + struct.pack(">ddd", x, y, z)
-            + write_varint(0) + write_varint(0) + write_varint(0)
+            + write_lp_vec3(velocity)
             + struct.pack(">bbb", pitch, yaw, 0) + write_varint(0))
 
 
@@ -158,16 +164,79 @@ def _spawn_760(eid, type_id, x, y, z, yaw=90, pitch=10, uid=bytes(range(16))):
             + struct.pack(">hhh", 0, 0, 0))
 
 
+# Minecraft Wiki · LpVec3 的四组样向量（十六进制 -> 期望值）
+LP_VEC3_SAMPLES = [
+    ("00", (0.0, 0.0, 0.0)),
+    ("F1FF0000FFFF", (1.0, 0.0, -1.0)),
+    ("F6FF4001051F02", (10.0, 0.2, -5.0)),
+    ("F5FF7FFF000790F101", (123457.0, 15.071, 0.0)),
+]
+
+
+def test_lp_vec3():
+    print("\n== 2b. LpVec3 编解码（Spawn Entity 速度字段）==")
+    for hex_bytes, expected in LP_VEC3_SAMPLES:
+        raw = bytes.fromhex(hex_bytes)
+        buf = PacketBuffer(raw)
+        got = buf.read_lp_vec3()
+        check(f"LpVec3 解码 {hex_bytes}",
+              all(abs(a - b) < 1e-3 for a, b in zip(got, expected, strict=True)),
+              f"got {got} expect {expected}")
+        check(f"LpVec3 解码 {hex_bytes} 精确消费全部字节",
+              buf.at_end(), f"remaining {buf.remaining}")
+        check(f"LpVec3 编码 {hex_bytes}",
+              write_lp_vec3(expected).hex().upper() == hex_bytes,
+              f"got {write_lp_vec3(expected).hex().upper()}")
+
+    # 静止向量必须只占 1 字节——按 3 个 VarInt 读会吃掉后面的角度字节
+    check("静止向量编码为单字节 0x00", write_lp_vec3((0.0, 0.0, 0.0)) == b"\x00")
+
+    # 截断帧不能抛穿，由调用方转成「该变体失败」
+    try:
+        PacketBuffer(bytes.fromhex("F1")).read_lp_vec3()
+        check("截断 LpVec3 抛受控异常", False)
+    except Exception:
+        check("截断 LpVec3 抛受控异常", True)
+
+
 def test_entities_774():
     print("\n== 3. 774 实体线格式 ==")
-    names = {1: "zombie", 2: "item_frame"}
+    names = {1: "zombie", 2: "item_frame", 3: "minecart"}
     tracker = EntityTracker()
     payload = _spawn_774(7, 2, 1.5, 64.0, -3.5, yaw=-90, pitch=15)
     check("774 Spawn Entity 解析", tracker.on_spawn_entity(payload, names, 774))
     rec = tracker._entities[7][1]
     check("774 yaw 符号位转 0..255", rec.yaw == 166, f"got {rec.yaw}")
     check("774 pitch 转 0..255", rec.pitch == 15, f"got {rec.pitch}")
+    check("静止实体 Motion 为 0", rec.motion == (0.0, 0.0, 0.0),
+          f"got {rec.motion}")
     check("旧布局仍可解析", tracker.on_spawn_entity(_spawn_760(8, 1, 0, 0, 0), names, 760))
+
+    # 静止矿车（velocity=0，线上只有 1 字节）必须能保存
+    tracker2 = EntityTracker()
+    stopped = _spawn_774(9, 3, 0.5, 64.0, 0.5, yaw=0, pitch=0,
+                         velocity=(0.0, 0.0, 0.0))
+    check("静止矿车（LpVec3=0x00）不被丢弃",
+          tracker2.on_spawn_entity(stopped, names, 774) and tracker2.count == 1,
+          f"count={tracker2.count}")
+    check("静止矿车角度不被速度字节污染",
+          tracker2.count == 1 and tracker2._entities[9][1].yaw == 0
+          and tracker2._entities[9][1].pitch == 0,
+          f"got yaw={tracker2._entities[9][1].yaw if tracker2.count else None}")
+
+    # 移动矿车：速度与角度都要正确
+    tracker3 = EntityTracker()
+    moving = _spawn_774(10, 3, 0.5, 64.0, 0.5, yaw=64, pitch=32,
+                        velocity=(1.0, 0.0, -1.0))
+    check("移动矿车解析", tracker3.on_spawn_entity(moving, names, 774))
+    mrec = tracker3._entities[10][1]
+    check("移动矿车角度正确", mrec.yaw == 64 and mrec.pitch == 32,
+          f"got yaw={mrec.yaw} pitch={mrec.pitch}")
+    check("移动矿车速度写入 Motion",
+          all(abs(a - b) < 1e-3
+              for a, b in zip(mrec.motion, (1.0, 0.0, -1.0), strict=True)),
+          f"got {mrec.motion}")
+
 
     # teleport 774
     tp = (write_varint(7) + struct.pack(">dddddd", 10.0, 65.0, 10.0, 0, 0, 0)
@@ -190,6 +259,35 @@ def test_entities_774():
     check("新实体用本会话维度", tracker._entities[9][0] == "minecraft:the_nether")
     other = EntityTracker()
     check("另一个 tracker 维度不受影响", other.dimension == "minecraft:overworld")
+
+
+# ---------------------------------------------------------------------------
+# 3b. 容器覆盖统计（未打开的容器内容拿不到）
+# ---------------------------------------------------------------------------
+def test_container_coverage():
+    print("\n== 3b. 容器覆盖统计 ==")
+    parser = ProtocolParser(allow_download=False)
+    entities = [
+        {"x": 1, "y": 64, "z": 2,
+         "nbt": {"id": nbt.String("minecraft:dispenser")}},
+        {"x": 3, "y": 64, "z": 4,
+         "nbt": {"id": nbt.String("minecraft:hopper")}},
+        {"x": 5, "y": 64, "z": 6,
+         "nbt": {"id": nbt.String("minecraft:sign")}},
+        {"x": 7, "y": 64, "z": 8, "nbt": None},
+    ]
+    parser._note_seen_containers(entities)
+    check("只登记容器方块实体",
+          set(parser._seen_containers) == {(1, 64, 2), (3, 64, 4)},
+          f"got {sorted(parser._seen_containers)}")
+    check("非容器（告示牌）不计入", (5, 64, 6) not in parser._seen_containers)
+
+    parser._opened_containers.add((1, 64, 2))
+    unopened = [pos for pos in parser._seen_containers
+                if pos not in parser._opened_containers]
+    check("已打开的不算未覆盖", unopened == [(3, 64, 4)], f"got {unopened}")
+
+    parser._report_unopened_containers()   # 不应抛异常
 
 
 # ---------------------------------------------------------------------------
@@ -324,15 +422,150 @@ def test_p2():
     check("不回退到未来版本", all(d != "26.1" for d in dirs), f"got {dirs[:5]}")
 
 
+def test_block_updates():
+    """方块增量（Block Change / Multi Block Change / Update Light）+ level.dat 时间"""
+    print("\n== 9. 方块增量 / 光照 / 世界时间 ==")
+    from core.block_registry import load_registry
+    from core.chunk_format import (
+        ChunkSection,
+        ParsedChunk,
+        ParsedLight,
+        _bits_for_palette,
+        _unpack_values,
+        apply_block_changes_to_chunk,
+        build_chunk_nbt,
+        patch_chunk_root_blocks,
+        patch_chunk_root_light,
+    )
+
+    registry = load_registry(
+        774, os.path.join(ROOT, "core", "data"), allow_download=False)
+    check("方块注册表可用", registry.loaded)
+    off = registry.state_id_for(
+        "minecraft:lever", {"face": "floor", "facing": "north", "powered": "false"})
+    on = registry.state_id_for(
+        "minecraft:lever", {"face": "floor", "facing": "north", "powered": "true"})
+    stone = registry.state_id_for("minecraft:stone", {})
+    check("拉杆状态 ID 可查", off is not None and on is not None and off != on)
+
+    # ---- 包解析 ----
+    parser = ProtocolParser(world_dir=".", allow_download=False)
+    parser.protocol_version = 774
+    parser.dimension_name = "minecraft:overworld"
+
+    def pack_pos(x, y, z):
+        return (((x & 0x3FFFFFF) << 38)
+                | ((z & 0x3FFFFFF) << 12)
+                | (y & 0xFFF))
+
+    parser._on_block_change(struct.pack(">Q", pack_pos(50, 5, -30))
+                            + write_varint(on))
+    pending = parser.pending_block_changes
+    check("Block Change 入缓存",
+          pending.get(("minecraft:overworld", 3, -2), {}).get((50, 5, -30)) == on)
+
+    record = ((on << 12) | ((50 & 15) << 8) | (((-30) & 15) << 4) | (5 & 15))
+    coord = (((3 & 0x3FFFFF) << 42)
+             | (((-2) & 0x3FFFFF) << 20) | (0 & 0xFFFFF))
+    parser.pending_block_changes.clear()
+    parser._on_multi_block_change(
+        struct.pack(">Q", coord) + write_varint(1) + write_varint(record))
+    got = parser.pending_block_changes.get(
+        ("minecraft:overworld", 3, -2), {}).get((50, 5, -30))
+    check("Multi Block Change 解出同一格", got == on, f"got {got}")
+
+    # ---- 内存态合并（区块还没落盘）----
+    sections = [
+        ChunkSection(block_count=0, fluid_count=0, block_states=[], biomes=[],
+                     block_single=0)
+        for _ in range(24)
+    ]
+    sections[4] = ChunkSection(
+        block_count=4096, fluid_count=0, block_states=[0] * 4096, biomes=[],
+        block_palette=[stone, off], block_bits=4)
+    parsed = ParsedChunk(x=3, z=-2, heightmaps={}, sections=sections,
+                         min_section_y=-4, section_count=24)
+    applied = apply_block_changes_to_chunk(parsed, {(50, 5, -30): on})
+    check("内存态应用 1 格", applied == 1)
+    check("调色板扩到 3 项", len(parsed.sections[4].block_palette or []) == 3)
+
+    root, _end = nbt.parse_named_tag(
+        build_chunk_nbt(parsed, registry=registry, data_version=3953), 0)
+    section0 = [s for s in root["sections"] if s.get("Y") == 0][0]
+    palette = section0["block_states"]["palette"]
+    powered = [(e.get("Properties") or {}).get("powered") for e in palette]
+    check("构建的 NBT 含 powered=true", "true" in powered, f"got {powered}")
+    bits = _bits_for_palette(len(palette), 4)
+    values = _unpack_values(section0["block_states"]["data"], bits, 4096)
+    local = ((5 & 15) << 8) | (((-30) & 15) << 4) | (50 & 15)
+    check("目标格指向 powered=true",
+          (palette[values[local]].get("Properties") or {}).get("powered") == "true")
+
+    # ---- 磁盘态补丁（幂等）----
+    check("磁盘补丁生效",
+          patch_chunk_root_blocks(root, {(50, 5, -30): off}, registry))
+    section0 = [s for s in root["sections"] if s.get("Y") == 0][0]
+    palette = section0["block_states"]["palette"]
+    bits = _bits_for_palette(len(palette), 4)
+    values = _unpack_values(section0["block_states"]["data"], bits, 4096)
+    check("补丁改回 powered=false",
+          (palette[values[local]].get("Properties") or {}).get("powered") == "false")
+    size_before = len(palette)
+    patch_chunk_root_blocks(root, {(50, 5, -30): off}, registry)
+    section0 = [s for s in root["sections"] if s.get("Y") == 0][0]
+    check("重复补丁不扩调色板",
+          len(section0["block_states"]["palette"]) == size_before)
+
+    # ---- 光照补丁：掩码位 = 节序号 + 1 ----
+    light = ParsedLight(
+        x=3, z=-2,
+        sky_light_mask=[1 << 5], block_light_mask=[1 << 6],
+        empty_sky_light_mask=[], empty_block_light_mask=[],
+        sky_light=[bytes([0xFF] * 2048)],
+        block_light=[bytes([0x0F] * 2048)],
+    )
+    check("光照补丁生效", patch_chunk_root_light(root, light))
+    by_y = {s.get("Y"): s for s in root["sections"]}
+    check("天空光写入 Y=0", len(by_y[0].get("SkyLight") or b"") == 2048)
+    check("方块光写入 Y=1", len(by_y[1].get("BlockLight") or b"") == 2048)
+    check("Y=2 未被写", not by_y[2].get("SkyLight"))
+
+    # ---- 世界时间 / 难度 / 游戏模式 ----
+    parser._on_update_time(struct.pack(">qq?", 1000, 18000, True))
+    check("Update Time 解析", parser.time_of_day == 18000)
+    check("tickDayTime=true 不冻结", parser.day_time_frozen is False)
+    parser._on_update_time(struct.pack(">qq?", 1000, 18000, False))
+    check("tickDayTime=false 视为停时", parser.day_time_frozen is True)
+
+    parser._on_game_state_change(struct.pack(">Bf", 3, 1.0))
+    check("Game State 解析 gamemode", parser.game_mode == 1)
+    parser._on_difficulty(write_varint(2) + b"\x01")
+    check("Difficulty 解析", parser.difficulty == 2)
+
+    from core.level_dat import build_level_dat
+    level, _end = nbt.parse_named_tag(build_level_dat(
+        data_version=3953, time_of_day=18000, game_mode=0, difficulty=2,
+        day_time_frozen=True), 0)
+    data = level["Data"]
+    check("level.dat DayTime", int(data["DayTime"]) == 18000)
+    check("level.dat GameType", int(data["GameType"]) == 0)
+    check("level.dat Difficulty", int(data["Difficulty"]) == 2)
+    check("level.dat 停时 GameRule",
+          str(data["GameRules"]["doDaylightCycle"]) == "false")
+
+
 def main():
     test_tables()
     test_native_types()
+    test_lp_vec3()
     test_entities_774()
+    test_container_coverage()
     test_position()
     test_map_icons()
     test_decompress_guard()
     test_robustness()
     test_p2()
+    test_block_updates()
     print("\n" + "=" * 60)
     print(f"1.21.11 兼容性测试: {PASSED} 通过, {FAILED} 失败")
     print("=" * 60)

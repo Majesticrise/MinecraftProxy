@@ -16,13 +16,15 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **容器内容** | **打开过的**箱子/木桶/潜影盒/熔炉等，内容直接写进导出世界的方块实体；含 `Set Slot` 增量更新（拿取/放入也同步）与**双箱 27+27 拆分**（1.13+ 按方块属性精确判定左右半格；协议限制：服务器只在你打开时才下发内容） |
 | **物品组件（1.20.5+）** | 按该版本 protocol.json 的类型树精确解析（含全部 50+ 种组件），容器内容在最新版本同样可捕获 |
 | **地图画** | `Map Data` 包累积 128×128 色板，导出为 `data/map_<id>.dat`（用 `/give @s filled_map[minecraft:map_id=<id>]` 取出查看） |
-| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容**，写入 1.17+ 的 `entities/` 区域文件；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局 |
+| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
 | **旧版内容还原** | 1.8–1.12.2 的数字物品 id（箱子/熔炉/展示框物品、潜影盒内嵌物品）与方块 metadata（朝向 / 开关 / 轴 / 等级 / 半格 / 双台阶 / 铁轨形状 / 按钮拉杆朝向 / 告示牌旋转等）在导出时还原为现代资源名与 `Properties`，门的上半朝向按相邻半块补齐；否则旧版世界里的楼梯、门、床、作物会全部退化为默认状态 |
 | **一键自检** | `python main.py --doctor`：Python / 数据表 / 端口 / JDK / agent 逐项检查，问题截图即可求助 |
 | **动态世界高度** | 主世界 24 节 / 下界末地 16 节 / 模组可更多，自动适配 |
 | **多维度** | 主世界、下界、末地、以及模组自定义维度各自独立目录 |
 | **多玩家安全** | 进程级共享锁，并发写同一区域文件不会损坏 |
-| **光照保真** | `SkyLight` / `BlockLight` 写入对应 section |
+| **光照保真** | `SkyLight` / `BlockLight` 写入对应 section；1.18+ 独立下发的 `Update Light` 包同样按节合并（区块已落盘则原子读改写补上） |
+| **方块改动追平** | `Block Change` / `Multi Block Change` 逐格记录，区块未落盘并进内存、已落盘原子读改写，会话结束再兜底补写——导出的就是**退出那一刻**的方块状态 |
+| **世界时间/难度** | `Update Time` / `Game State Change` / `Server Difficulty` 写进 `level.dat` 的 `DayTime` / `GameType` / `Difficulty` |
 | **方块实体更新** | 区块发出后改动的告示牌文字、置物架（Shelf，1.21.9，可放 3 格物品）等方块实体，由 `Block Entity Data` 包按坐标合并回区块（去重 / 缺 `id` 自动继承 / 按维度隔离），会话收尾兜底写盘 |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
 | **免安装 exe / 自动构建** | GitHub Actions 自动构建 Windows onedir 免安装包（`MinecraftProxy.exe` + `_internal/`，**非单文件**）与 `mc-mirror-agent.jar`；打 `v*` tag 自动发布到 Release，用户无需装 Python |
@@ -456,7 +458,7 @@ dist/MinecraftProxy/
 ```bash
 # 1) 改 core/__init__.py 的 __version__，同步 README 与 handoff
 # 2) 提交后打 tag（tag 必须与 __version__ 相同，否则 release job 直接失败）
-git tag v2.7.4 && git push origin v2.7.4
+git tag v2.7.6 && git push origin v2.7.6
 ```
 
 `fetch_seed_data.py` 在 CI 里失败不阻塞构建：数据表本来就会在用户首次运行时自动下载，
@@ -470,7 +472,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 24 个套件共 1415 条断言，全部通过：
+当前 24 个套件共 1462 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -490,8 +492,8 @@ python tests/audit.py              # 能力边界审计
 | `extracapture_test.py` | 63 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
 | `blockentity_update_test.py` | 20 | **方块实体更新**（同坐标去重 / 缺 id 继承 / 空 NBT 忽略 / 已落盘区块读改写 / 会话收尾兜底 / 展示框 Facing 与 ItemRotation） |
 | `legacy112_test.py` | 251 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
-| `srv_test.py` | 32 |
-| `protocol_774_test.py` | 44 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
+| `srv_test.py` | 32 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
+| `protocol_774_test.py` | 91 | **1.21.11 兼容性**（配置阶段包表与方向别名 / 求值器 native 类型 / **LpVec3 编解码（Wiki 四组样向量 + 静止单字节）** / 774 Spawn Entity·Teleport·Sync Entity Position / 静止与移动矿车 / 容器覆盖统计 / Synchronize Player Position / Map Data 图标 / 压缩帧有界解压 / 路径穿越与 NBT 钳制 / `.mcc` 外置区块 / **方块增量（Block Change·Multi Block Change·Update Light）与 level.dat 时间难度**） |
 | `protosession_test.py` | 57 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
@@ -552,9 +554,35 @@ ruff check .
   Shelf 里放/取物品，只要发生在抓取期间就会合并进区块；更新包通常不带 `id`，
   按同坐标已有实体继承（无实体可继承的更新会被丢弃并记 debug 日志）
 - **实体是「看到过的快照」**：类型/坐标/朝向/UUID（1.13+）+ 装备（HandItems/
-  ArmorItems）+ 生物血量 + 展示框内容与朝向（Facing/ItemRotation）（装备与元数据需要该版本的 protocol.json，
+  ArmorItems）+ 生物血量 + 展示框内容与朝向（Facing/ItemRotation）+ 最后一次已知
+  速度（`Motion`）（装备与元数据需要该版本的 protocol.json，
   目前覆盖 36 个正式版本；777/26.3 无独立数据目录，用 26.1）；已离开视野的实体若未收到
   销毁包会留在快照里
+- **红石机器/矿车（关机状态）的保真度**：
+  - **红石结构完全保真**：中继器 `delay`/`locked`/`facing`、比较器 `mode`、活塞
+    `extended`/`facing`、红石线四向连接与 `power`、侦测器/铁轨/发射器朝向等
+    全部是方块状态，按服务端下发的状态 ID 原样写进调色板，导出后与服务器一致。
+  - **落盘后的方块改动会追平**：`Block Change`（单格）与 `Multi Block Change`
+    （整节批量）都会被记录，区块已写盘时走原子读改写补丁、未写盘时并进内存结构，
+    会话结束再兜底补写一次。因此「进服 → 拉一下拉杆 → 退出」导出的就是拉杆
+    **被拉下后**的状态，而不是区块首次下发那一刻的样子。
+  - **独立光照更新会追平**：1.18+ 的光照不再随区块下发，`Update Light` 包同样
+    按节合并进 `SkyLight`/`BlockLight`，导出后不会整片黑或整片亮。
+  - **机器里的容器内容只覆盖打开过的**（见上一条）：发射器/漏斗/箱子里的物品
+    若不打开就导不出去。会话结束时程序会提示「容器内容未捕获: N 个容器在本次
+    会话中未打开过」并给出坐标，按提示去开一次即可。
+  - **矿车车体保真，车内物品拿不到**：`minecraft:minecart` / `chest_minecart` /
+    `hopper_minecart` / `tnt_minecart` 等 7 种变体是独立实体类型，类型/坐标/朝向/
+    UUID/速度都会写出；但箱子/漏斗矿车的 `Items` 客户端从不接收（协议设计），
+    导出后是空车。
+  - **运动中的机器不追**：只记录「最后一次看到」的方块状态与实体速度，红石时钟、
+    飞行器、运行中的矿车这类每 tick 变化的装置无法还原成某一时刻的快照。
+    （停着的矿车是准的：`Rel Entity Move` / `Entity Move Look` / `Entity Look` /
+    `Move Minecart` / `Entity Velocity` 都会更新坐标与 `Motion`。）
+- **level.dat 带上服务器的时间与难度**：`Update Time` 的当天时刻写进 `DayTime`
+  （并据 `tickDayTime` 决定 `doDaylightCycle`），`Game State Change` 的 gamemode
+  写进 `GameType`，`Server Difficulty` 写进 `Difficulty`；服务器没发这些包时用
+  默认值（6000 刻 / 创造 / 简单）
 - **地图画需要对应 mod/指令取出查看**：导出的 `data/map_<id>.dat` 可用
   `/give @s filled_map[minecraft:map_id=<id>]`（1.20.5+）取出
 - **生物群系已真实识别**（不再是占位值）：

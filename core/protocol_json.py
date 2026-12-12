@@ -555,7 +555,8 @@ class PacketTypeEvaluator:
         if name == "restBuffer":
             return buf.read_rest()
         if name == "lpVec3":
-            return [buf.read_varint() for _ in range(3)]
+            # 低精度向量：静止时只占 1 字节 0x00，不能按 3 个 VarInt 读
+            return list(buf.read_lp_vec3())
         if name == "uuid":
             return buf.read_uuid()
         # 774 起 protocol.json 把 UUID 写成大写原生类型

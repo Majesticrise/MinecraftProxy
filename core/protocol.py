@@ -29,6 +29,8 @@ from .block_registry import (
 )
 from .chunk_format import (
     ParsedChunk,
+    apply_block_changes_to_chunk,
+    apply_light_update,
     build_chunk_nbt,
     compress_chunk_nbt,
     parse_block_entity_data_packet,
@@ -40,8 +42,13 @@ from .chunk_format import (
     parse_legacy_map_chunk_bulk_packet,
     parse_mid_chunk_data_packet,
     parse_unload_chunk_packet,
+    parse_update_light_packet,
 )
-from .containers import parse_set_slot, parse_window_items
+from .containers import (
+    container_entity_id,
+    parse_set_slot,
+    parse_window_items,
+)
 from .data_tables import load_name_map
 from .datatypes import PacketBuffer, write_string, write_varint
 from .entities import EntityTracker
@@ -74,6 +81,8 @@ DEFAULT_MIN_SECTION_Y = -4
 MAX_PENDING_CHUNKS = 8192
 # 单个区块缓存的最大方块实体数（防止同一区块被反复发 BE 包时无界增长）
 MAX_PENDING_ENTITIES_PER_CHUNK = 4096
+# 单个区块缓存的光照更新条数（每条约 2 KiB/节，太多会吃内存）
+MAX_PENDING_LIGHT_PER_CHUNK = 16
 
 # 协议版本分段（决定区块线格式家族）
 #
@@ -292,6 +301,24 @@ class ProtocolParser:
             tuple[str, int, int], list[dict[str, Any]]
         ] = {}
 
+        # 缓存：区块落盘之后才到达的单方块改动
+        # 键 = (维度名, 区块X, 区块Z)，值 = {(世界x, y, z): 全局状态ID}
+        # 同一格后到的改动覆盖先到的（服务端发的就是最新状态）
+        self.pending_block_changes: dict[
+            tuple[str, int, int], dict[tuple[int, int, int], int]
+        ] = {}
+
+        # 缓存：区块落盘之后才到达的独立光照更新（按到达顺序应用）
+        self.pending_light: dict[tuple[str, int, int], list[Any]] = {}
+
+        # level.dat 的实时信息（Update Time / Game State / Difficulty / Spawn）
+        self.world_age: int | None = None
+        self.time_of_day: int | None = None
+        self.day_time_frozen: bool = False
+        self.game_mode: int | None = None
+        self.difficulty: int | None = None
+        self.spawn_pos: tuple[int, int, int] | None = None
+
         # 回调
         self.on_chunk_complete: Callable[[ChunkData, Any], Any] | None = None
         # 任务登记器：用于把区块写入协程托管给提取器，会话结束时统一 drain
@@ -312,6 +339,10 @@ class ProtocolParser:
         # 打开中的容器窗口会话：window_id -> {pos, items}
         # （Window Items 建立基线，Set Slot 增量更新，Close Window 落盘）
         self._window_sessions: dict[int, dict[str, Any]] = {}
+        # 容器覆盖统计：区块里出现过、但整场会话没打开过的容器，内容客户端
+        # 根本收不到（协议如此），收尾时汇总提示用户去开一次
+        self._seen_containers: dict[tuple[int, int, int], str] = {}
+        self._opened_containers: set[tuple[int, int, int]] = set()
         # protocol.json 求值器（物品组件 / 装备 / 实体元数据按版本精确解析）
         self._proto_evaluator: Any = None
         self._proto_evaluator_loaded_for: int | None = None
@@ -1080,6 +1111,8 @@ class ProtocolParser:
         if pos is None:
             return
         x, y, z = pos
+        # 这个容器确实被打开过，内容已经拿到了（哪怕是空容器）
+        self._opened_containers.add((int(x), int(y), int(z)))
         if self.on_container_items is not None:
             try:
                 result = self.on_container_items(
@@ -1202,6 +1235,147 @@ class ProtocolParser:
         self.entity_tracker.on_entity_metadata(
             payload, self._items_table(), evaluator=self._proto_evaluator)
 
+    def _on_rel_entity_move(self, payload: bytes) -> None:
+        """Rel Entity Move：相对位移（1/4096 格）"""
+        self.entity_tracker.on_rel_entity_move(payload)
+
+    def _on_entity_move_look(self, payload: bytes) -> None:
+        self.entity_tracker.on_entity_move_look(payload)
+
+    def _on_entity_look(self, payload: bytes) -> None:
+        self.entity_tracker.on_entity_look(payload)
+
+    def _on_vehicle_move(self, payload: bytes) -> None:
+        self.entity_tracker.on_vehicle_move(payload)
+
+    def _on_move_minecart(self, payload: bytes) -> None:
+        """1.21.11+ 矿车专用移动包（带 entityId 与 steps 数组）"""
+        self.entity_tracker.on_move_minecart(payload)
+
+    def _on_entity_velocity(self, payload: bytes) -> None:
+        self.entity_tracker.on_entity_velocity(payload)
+
+    # -------------------------------------------------- 方块改动 / 光照 / 时间
+    def _buffer_block_change(self, x: int, y: int, z: int,
+                             state_id: int) -> None:
+        """把单方块改动按区块暂存，等该区块落盘时再合并"""
+        key = (self.dimension_name, x >> 4, z >> 4)
+        bucket = self.pending_block_changes.setdefault(key, {})
+        bucket[(x, y, z)] = state_id
+        while len(self.pending_block_changes) > MAX_PENDING_CHUNKS:
+            oldest = next(iter(self.pending_block_changes))
+            if oldest == key:
+                break
+            self.pending_block_changes.pop(oldest, None)
+
+    def _on_block_change(self, payload: bytes) -> None:
+        """Block Change：单个方块状态变化（拉杆/红石/挖掘）"""
+        try:
+            buf = PacketBuffer(payload)
+            x, y, z = buf.read_position()
+            state_id = buf.read_varint()
+        except Exception as exc:
+            logger.debug(f"Block Change 解析失败: {exc}")
+            return
+        self._buffer_block_change(x, y, z, state_id)
+
+    def _on_multi_block_change(self, payload: bytes) -> None:
+        """Multi Block Change：一个区块内成批的方块变化
+
+        记录格式（1.16.2+，minecraft.wiki § Multi Block Change）：
+          varint record = stateId << 12 | (x & 15) << 8 | (z & 15) << 4 | (y & 15)
+        """
+        try:
+            buf = PacketBuffer(payload)
+            packed = buf.read_ulong()
+            chunk_x = packed >> 42
+            chunk_z = (packed >> 20) & 0x3FFFFF
+            section_y = packed & 0xFFFFF
+            if chunk_x >= 1 << 21:
+                chunk_x -= 1 << 22
+            if chunk_z >= 1 << 21:
+                chunk_z -= 1 << 22
+            if section_y >= 1 << 19:
+                section_y -= 1 << 20
+            count = buf.read_varint()
+            if not (0 <= count <= 65536):
+                return
+            records = [buf.read_varint() for _ in range(count)]
+        except Exception as exc:
+            logger.debug(f"Multi Block Change 解析失败: {exc}")
+            return
+
+        base_x = chunk_x << 4
+        base_z = chunk_z << 4
+        base_y = section_y << 4
+        for record in records:
+            state_id = record >> 12
+            local = record & 0xFFF
+            x = base_x + ((local >> 8) & 15)
+            z = base_z + ((local >> 4) & 15)
+            y = base_y + (local & 15)
+            self._buffer_block_change(x, y, z, state_id)
+        logger.debug(
+            f"批量方块变化: 区块({chunk_x},{chunk_z}) 节 {section_y}，{count} 格")
+
+    def _on_update_light(self, payload: bytes) -> None:
+        """Update Light：独立光照更新（1.18+ 不再随区块下发）"""
+        light = parse_update_light_packet(
+            payload, protocol_version=self.protocol_version)
+        if light is None:
+            return
+        key = (self.dimension_name, light.x, light.z)
+        bucket = self.pending_light.setdefault(key, [])
+        # 同一区块的光照更新可能反复到达：只保留最近若干条，避免内存无限增长
+        if len(bucket) < MAX_PENDING_LIGHT_PER_CHUNK:
+            bucket.append(light)
+        else:
+            bucket[-1] = light
+        while len(self.pending_light) > MAX_PENDING_CHUNKS:
+            oldest = next(iter(self.pending_light))
+            if oldest == key:
+                break
+            self.pending_light.pop(oldest, None)
+        logger.debug(f"光照更新: ({light.x}, {light.z})")
+
+    def _on_update_time(self, payload: bytes) -> None:
+        """Update Time：世界总刻数 / 当天时刻 / 是否停时"""
+        try:
+            buf = PacketBuffer(payload)
+            self.world_age = buf.read_long()
+            self.time_of_day = buf.read_long()
+            self.day_time_frozen = not buf.read_bool()
+        except Exception:
+            return
+
+    def _on_game_state_change(self, payload: bytes) -> None:
+        """Game State Change：取 change_game_mode(3) 的 gamemode"""
+        try:
+            buf = PacketBuffer(payload)
+            reason = buf.read_ubyte()
+            value = buf.read_float()
+        except Exception:
+            return
+        if reason == 3:
+            self.game_mode = int(round(value))
+
+    def _on_difficulty(self, payload: bytes) -> None:
+        try:
+            buf = PacketBuffer(payload)
+            self.difficulty = buf.read_varint()
+            buf.read_bool()            # difficultyLocked
+        except Exception:
+            return
+
+    def _on_spawn_position(self, payload: bytes) -> None:
+        """Set Default Spawn Position：GlobalPos（维度名 + position）"""
+        try:
+            buf = PacketBuffer(payload)
+            buf.read_string(256)       # dimensionName
+            self.spawn_pos = buf.read_position()
+        except Exception:
+            return
+
     def _on_position(self, payload: bytes) -> None:
         """
         serverbound 的 Position / Position Look / Set Player Position 等：
@@ -1269,12 +1443,25 @@ class ProtocolParser:
         # 还没等到区块重发的方块实体更新：直接合并进已落盘的区块
         if self.pending_block_entities and extractor is not None:
             await self._flush_pending_block_entities(extractor)
+        # 同理：方块改动与独立光照
+        if self.pending_block_changes and extractor is not None:
+            await self._flush_pending_block_changes(extractor)
+        if self.pending_light and extractor is not None:
+            await self._flush_pending_light(extractor)
         if self.player_pos is not None:
             # 负坐标必须 floor（int(-0.9) == 0 会让出生点偏一格）
             extractor.spawn = (
                 math.floor(self.player_pos[0]),
                 math.floor(self.player_pos[1]),
                 math.floor(self.player_pos[2]))
+        if extractor is not None:
+            # 时间/天气/难度/游戏模式 -> level.dat
+            extractor.world_state = {
+                "time_of_day": self.time_of_day,
+                "day_time_frozen": self.day_time_frozen,
+                "game_mode": self.game_mode,
+                "difficulty": self.difficulty,
+            }
 
         # 模组方块 / 注册表未收录 ID 汇总告警（只在会话结束时提示一次，避免刷屏）
         try:
@@ -1283,6 +1470,12 @@ class ProtocolParser:
             summary = None
         if summary:
             logger.warning(summary)
+
+        # 未打开过的容器：内容拿不到，提醒用户补开（红石机器尤其需要）
+        try:
+            self._report_unopened_containers()
+        except Exception as exc:
+            logger.debug(f"容器覆盖统计失败: {exc}")
 
     async def _flush_pending_block_entities(self, extractor) -> None:
         """会话收尾：把还没等到区块重发的方块实体更新合并进已落盘区块"""
@@ -1300,13 +1493,92 @@ class ProtocolParser:
         if written:
             logger.info(f"方块实体更新: 已补写 {written} 个区块")
 
+    async def _flush_pending_block_changes(self, extractor) -> None:
+        """会话收尾：把没等到区块重发的方块改动补写进已落盘区块"""
+        pending = self.pending_block_changes
+        self.pending_block_changes = {}
+        written = 0
+        cells = 0
+        for (dimension, chunk_x, chunk_z), changes in pending.items():
+            try:
+                if await extractor.apply_block_changes(
+                        dimension, chunk_x, chunk_z, changes, self.registry):
+                    written += 1
+                    cells += len(changes)
+            except Exception as exc:
+                logger.debug(
+                    f"方块改动写盘失败 ({chunk_x}, {chunk_z}): {exc}")
+        if written:
+            logger.info(
+                f"方块改动: 已合并 {cells} 格 / {written} 个区块")
+
+    async def _flush_pending_light(self, extractor) -> None:
+        """会话收尾：把没等到区块重发的光照更新补写进已落盘区块"""
+        pending = self.pending_light
+        self.pending_light = {}
+        written = 0
+        for (dimension, chunk_x, chunk_z), updates in pending.items():
+            try:
+                if await extractor.apply_light_updates(
+                        dimension, chunk_x, chunk_z, updates):
+                    written += 1
+            except Exception as exc:
+                logger.debug(
+                    f"光照更新写盘失败 ({chunk_x}, {chunk_z}): {exc}")
+        if written:
+            logger.info(f"光照更新: 已补写 {written} 个区块")
+
     # ------------------------------------------------------------ 区块输出
+    def _note_seen_containers(self, block_entities: list[dict[str, Any]]) -> None:
+        """登记区块里出现的容器方块实体（用于收尾的「未打开」汇总）"""
+        for entity in block_entities:
+            nbt_value = entity.get("nbt")
+            if not isinstance(nbt_value, dict):
+                continue
+            name = nbt_value.get("id")
+            if not isinstance(name, str) or container_entity_id(name) is None:
+                continue
+            try:
+                key = (int(entity["x"]), int(entity["y"]), int(entity["z"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            self._seen_containers[key] = name
+
+    def _report_unopened_containers(self) -> None:
+        """收尾提示：哪些容器整场会话都没打开过（内容无法获取）"""
+        unopened = sorted(
+            pos for pos in self._seen_containers
+            if pos not in self._opened_containers
+        )
+        if not unopened:
+            return
+        sample = "、".join(f"({x},{y},{z})" for x, y, z in unopened[:10])
+        more = f" 等 {len(unopened)} 个" if len(unopened) > 10 else ""
+        logger.warning(
+            f"容器内容未捕获: {len(unopened)} 个容器在本次会话中未打开过，"
+            f"导出后内容为空（客户端收不到未打开容器的物品）。"
+            f"需要完整内容请靠近并打开一次: {sample}{more}")
+
     def _emit_chunk(self, parsed: ParsedChunk) -> None:
         key = (self.dimension_name, parsed.x, parsed.z)
+
+        # 区块首次下发之前就到达的方块改动 / 光照更新：直接并进内存结构。
+        # 这里**只 peek 不 pop**：区块写入可能因「已完成度不够」被提取器跳过，
+        # 那样改动就只能靠收尾的读改写补上，所以缓存必须留到会话结束。
+        early_changes = self.pending_block_changes.get(key)
+        if early_changes:
+            applied = apply_block_changes_to_chunk(parsed, early_changes)
+            if applied:
+                logger.debug(
+                    f"区块 ({parsed.x}, {parsed.z}) 合并 {applied} 格方块改动")
+        for light in self.pending_light.get(key, []):
+            apply_light_update(parsed.sections, light)
+
         # 先 peek 不 pop：构建失败时更新必须保留，交给收尾补写
         pending = self.pending_block_entities.get(key, [])
         block_entities = _merge_block_entities(
             list(parsed.block_entities), pending, parsed.x, parsed.z)
+        self._note_seen_containers(block_entities)
 
         try:
             parsed.block_entities = block_entities
