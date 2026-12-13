@@ -35,6 +35,20 @@ _FRAME_TYPES = ("item_frame", "glow_item_frame")
 # 解析不到就放弃，不影响其他字段）
 _HEALTH_INDEX = 9
 
+# 1.13 ~ 1.21 全系列稳定的元数据索引（Entity 基类，不随生物类型漂移）
+_ENTITY_FLAGS_INDEX = 0          # byte：位掩码
+_CUSTOM_NAME_INDEX = 2           # optional_component
+_CUSTOM_NAME_VISIBLE_INDEX = 3   # boolean
+_SILENT_INDEX = 4                # boolean
+_NO_GRAVITY_INDEX = 5            # boolean
+_FLAG_INVISIBLE = 0x20
+_FLAG_GLOWING = 0x40
+
+# 掉落物实体（内容物品在元数据的 item_stack 里）
+_ITEM_TYPE = "minecraft:item"
+# 落沙：objectData 就是方块状态 id
+_FALLING_BLOCK_TYPE = "minecraft:falling_block"
+
 # 装备槽 -> Anvil 键（HandItems=[主手,副手], ArmorItems=[靴,腿,胸,头]）
 _EQUIPMENT_SLOTS = {0: "hand", 1: "offhand", 2: "feet", 3: "legs", 4: "chest", 5: "head"}
 
@@ -44,11 +58,12 @@ _DELTA_SCALE = 4096.0
 
 class EntityRecord:
     __slots__ = ("type_name", "uuid_bytes", "x", "y", "z", "yaw", "pitch",
-                 "motion", "extra")
+                 "motion", "object_data", "extra")
 
     def __init__(self, type_name: str, uuid_bytes: bytes,
                  x: float, y: float, z: float, yaw: float, pitch: float,
-                 motion: tuple[float, float, float] | None = None):
+                 motion: tuple[float, float, float] | None = None,
+                 object_data: int = 0):
         self.type_name = type_name
         self.uuid_bytes = uuid_bytes
         self.x = x
@@ -59,7 +74,12 @@ class EntityRecord:
         # 最后一次已知速度（格/tick）。静止的矿车就是 (0,0,0)，
         # 导出时直接写进 Motion，避免所有实体都塌成 0。
         self.motion: tuple[float, float, float] = motion or (0.0, 0.0, 0.0)
-        # 附加信息：equipment={槽键: 物品NBT}, health=float, frame_item=物品NBT
+        # Spawn Entity 的 objectData：落沙是方块状态 id，画是变体 id，
+        # 箭是射手 eid。语义按实体类型而定，不认识就不写。
+        self.object_data: int = object_data
+        # 附加信息：equipment={槽键: 物品NBT}, health=float, frame_item=物品NBT,
+        # item=掉落物物品NBT, custom_name=("nbt"|"json", 值), silent/no_gravity/
+        # invisible/glowing/custom_name_visible=bool
         self.extra: dict[str, Any] = {}
 
 
@@ -116,12 +136,12 @@ class EntityTracker:
                 pitch = buf.read_byte()
                 yaw = buf.read_byte()
                 buf.read_byte()    # 头部朝向
-                buf.read_varint()  # objectData
+                object_data = buf.read_varint()
             elif variant == "legacy_data":
                 pitch = buf.read_ubyte()
                 yaw = buf.read_ubyte()
                 buf.read_ubyte()   # 头部朝向
-                buf.read_varint()  # 附加数据
+                object_data = buf.read_varint()   # 附加数据
                 # 旧布局的速度是 3 个 Short，单位 1/8000 格每 tick
                 motion = (
                     buf.read_short() / 8000.0,
@@ -132,13 +152,15 @@ class EntityTracker:
                 pitch = buf.read_ubyte()
                 yaw = buf.read_ubyte()
                 motion = None
+                object_data = 0
             if not buf.at_end():
                 return False
             type_name = entity_names.get(type_id)
             if not type_name:
                 return False  # 没有类型表就不写（写错实体比不写更糟）
             self._remember(eid, type_name, uid, x, y, z,
-                           yaw & 0xFF, pitch & 0xFF, motion=motion)
+                           yaw & 0xFF, pitch & 0xFF, motion=motion,
+                           object_data=object_data)
             return True
         except Exception:
             return False
@@ -435,8 +457,9 @@ class EntityTracker:
         """
         Entity Metadata：VarInt eid + [(UByte index)(VarInt type)(value)]×n + 0xFF。
 
-        只提取高置信字段：展示框内容（item_stack 条目）、活体血量
-        （float @ index 9）。其他元数据（粒子/姿态等）不落盘。
+        只提取能高置信还原成磁盘 NBT 的字段：展示框/掉落物的物品、活体血量
+        （float @ index 9）、通用标志位（隐形/发光）、自定义名称、静音、
+        无重力。粒子/姿态等一律不落盘（索引随版本漂移，猜错比不写更糟）。
         """
         if evaluator is None or not evaluator.has_type("packet_entity_metadata"):
             return False
@@ -450,6 +473,7 @@ class EntityTracker:
                 return True
             _dimension, record = entry
             is_frame = any(t in record.type_name for t in _FRAME_TYPES)
+            is_item = record.type_name == _ITEM_TYPE
             from .protocol_json import slot_to_item
             for meta in value.get("metadata", []):
                 if not isinstance(meta, dict):
@@ -460,10 +484,35 @@ class EntityTracker:
                     item = slot_to_item(meta.get("value"), item_names)
                     if item:
                         record.extra["frame_item"] = item
+                elif is_item and mtype == "item_stack" and "item" not in record.extra:
+                    # 掉落物：内容物品就在元数据里，不取就是一堆空物品实体
+                    item = slot_to_item(meta.get("value"), item_names)
+                    if item:
+                        record.extra["item"] = item
                 elif mtype == "float" and key == _HEALTH_INDEX:
                     health_value = meta.get("value")
                     if isinstance(health_value, (int, float)):
                         record.extra["health"] = float(health_value)
+                elif mtype == "byte" and key == _ENTITY_FLAGS_INDEX:
+                    flags = meta.get("value")
+                    if isinstance(flags, int):
+                        record.extra["invisible"] = bool(flags & _FLAG_INVISIBLE)
+                        record.extra["glowing"] = bool(flags & _FLAG_GLOWING)
+                elif mtype == "optional_component" and key == _CUSTOM_NAME_INDEX:
+                    name = meta.get("value")
+                    if isinstance(name, str) and name:
+                        # 1.20.4 及更早：文本组件是 JSON 字符串
+                        record.extra["custom_name"] = ("json", name)
+                    elif isinstance(name, dict) and name:
+                        # 1.21.5+：文本组件是 NBT 复合
+                        record.extra["custom_name"] = ("nbt", name)
+                elif mtype == "boolean":
+                    if key == _CUSTOM_NAME_VISIBLE_INDEX:
+                        record.extra["custom_name_visible"] = bool(meta.get("value"))
+                    elif key == _SILENT_INDEX:
+                        record.extra["silent"] = bool(meta.get("value"))
+                    elif key == _NO_GRAVITY_INDEX:
+                        record.extra["no_gravity"] = bool(meta.get("value"))
             return True
         except Exception:
             return False
@@ -624,7 +673,8 @@ class EntityTracker:
     def _remember(self, eid: int, type_name: str, uid: bytes,
                   x: float, y: float, z: float, yaw: float, pitch: float,
                   dimension: str | None = None,
-                  motion: tuple[float, float, float] | None = None) -> None:
+                  motion: tuple[float, float, float] | None = None,
+                  object_data: int = 0) -> None:
         if type_name and ":" not in type_name:
             # 名称表里的值不带命名空间，写进现代实体 NBT 前补上
             type_name = "minecraft:" + type_name
@@ -633,16 +683,17 @@ class EntityTracker:
             self._entities.pop(oldest, None)
         dim = dimension if dimension is not None else self.dimension
         self._entities[eid] = (dim, EntityRecord(
-            type_name, uid, x, y, z, yaw, pitch, motion))
+            type_name, uid, x, y, z, yaw, pitch, motion, object_data))
 
     # ------------------------------------------------------------------ 落盘
     async def flush(self, world_dir: str, data_version: int,
-                    save_chunk_fn) -> int:
+                    save_chunk_fn, block_registry: Any = None) -> int:
         """
         把快照写进 entities 区域文件。
 
         save_chunk_fn(compressed_nbt, chunk_x, chunk_z, dimension) 为协程，
         由调用方提供（ChunkExtractor.save_entity_chunk 的包装）。
+        block_registry 用于把落沙的 objectData 还原成方块状态。
         返回写入的实体数。
         """
         if not self._entities:
@@ -652,7 +703,7 @@ class EntityTracker:
         buckets: dict[tuple[str, int, int], list[dict[str, Any]]] = defaultdict(list)
         for _eid, (dimension, rec) in self._entities.items():
             buckets[(dimension, int(rec.x) >> 4, int(rec.z) >> 4)].append(
-                _entity_nbt(rec, data_version))
+                _entity_nbt(rec, data_version, block_registry))
 
         total = 0
         for (dimension, cx, cz), entities in buckets.items():
@@ -755,7 +806,8 @@ def _uuid_to_nbt_int_array(uuid_bytes: bytes) -> nbt.IntArray | None:
     ])
 
 
-def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
+def _entity_nbt(rec: EntityRecord, data_version: int,
+                block_registry: Any = None) -> dict[str, Any]:
     mx, my, mz = rec.motion
     entry: dict[str, Any] = {
         "id": nbt.String(rec.type_name),
@@ -776,7 +828,33 @@ def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     except Exception:
         pass
 
-    # ---- 附加信息（装备 / 血量 / 展示框内容）----
+    # 生物默认会因远离玩家而 despawn，快照里必须钉住。
+    # 只有 Mob.readAdditionalSaveData 读这个键，其他实体忽略未知键。
+    if rec.type_name != "minecraft:player":
+        entry["PersistenceRequired"] = nbt.Byte(1)
+
+    # ---- 通用状态位（隐形 / 发光 / 静音 / 无重力 / 名牌可见）----
+    for extra_key, nbt_key in (
+        ("invisible", "Invisible"),
+        ("glowing", "Glowing"),
+        ("silent", "Silent"),
+        ("no_gravity", "NoGravity"),
+        ("custom_name_visible", "CustomNameVisible"),
+    ):
+        flag = rec.extra.get(extra_key)
+        if isinstance(flag, bool):
+            entry[nbt_key] = nbt.Byte(1 if flag else 0)
+
+    custom_name = rec.extra.get("custom_name")
+    if isinstance(custom_name, tuple) and len(custom_name) == 2:
+        encoding, value = custom_name
+        if encoding == "json" and isinstance(value, str):
+            # 1.20.4 及更早的磁盘格式就是 JSON 字符串
+            entry["CustomName"] = nbt.String(value)
+        elif encoding == "nbt" and isinstance(value, dict):
+            entry["CustomName"] = nbt.compound(value)
+
+    # ---- 附加信息（装备 / 血量 / 展示框内容 / 掉落物）----
     equipment = rec.extra.get("equipment")
     if equipment:
         empty = nbt.compound({})
@@ -794,11 +872,27 @@ def _entity_nbt(rec: EntityRecord, data_version: int) -> dict[str, Any]:
     frame_item = rec.extra.get("frame_item")
     if frame_item:
         entry["Item"] = nbt.compound(frame_item)
+    dropped_item = rec.extra.get("item")
+    if dropped_item:
+        entry["Item"] = nbt.compound(dropped_item)
+    if rec.type_name == _FALLING_BLOCK_TYPE and block_registry is not None:
+        # objectData 是方块状态 id；查不到就宁可不写（写错方块比空气更糟）
+        try:
+            state = block_registry.name_for(int(rec.object_data))
+        except Exception:
+            state = None
+        if state is not None:
+            properties = getattr(state, "properties", None) or {}
+            entry["BlockState"] = nbt.compound({
+                "Name": nbt.String(state.name),
+                "Properties": nbt.compound(
+                    {k: nbt.String(str(v)) for k, v in properties.items()}),
+            })
     if any(t in rec.type_name for t in _FRAME_TYPES):
         # 展示框朝向/旋转：Facing 必须补，否则导出后朝向错乱
         entry["Facing"] = nbt.Byte(_frame_facing(rec.yaw))
         entry["ItemRotation"] = nbt.Byte(int(rec.extra.get("frame_rotation", 0)) % 8)
-        entry["Invisible"] = nbt.Byte(0)
+        entry.setdefault("Invisible", nbt.Byte(0))
         if "glow_item_frame" not in rec.type_name:
             entry["Fixed"] = nbt.Byte(0)
     return entry

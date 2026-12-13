@@ -16,7 +16,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **容器内容** | **打开过的**箱子/木桶/潜影盒/熔炉等，内容直接写进导出世界的方块实体；含 `Set Slot` 增量更新（拿取/放入也同步）与**双箱 27+27 拆分**（1.13+ 按方块属性精确判定左右半格；协议限制：服务器只在你打开时才下发内容） |
 | **物品组件（1.20.5+）** | 按该版本 protocol.json 的类型树精确解析（含全部 50+ 种组件），容器内容在最新版本同样可捕获 |
 | **地图画** | `Map Data` 包累积 128×128 色板，导出为 `data/map_<id>.dat`（用 `/give @s filled_map[minecraft:map_id=<id>]` 取出查看） |
-| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
+| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容与朝向 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；**掉落物带 `Item`、命名生物带 `CustomName`、`Invisible`/`Glowing`/`Silent`/`NoGravity` 按元数据还原、生物带 `PersistenceRequired`（导出后不会自然消失）**，同一世界多次会话按 UUID 合并累积；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
 | **旧版内容还原** | 1.8–1.12.2 的数字物品 id（箱子/熔炉/展示框物品、潜影盒内嵌物品）与方块 metadata（朝向 / 开关 / 轴 / 等级 / 半格 / 双台阶 / 铁轨形状 / 按钮拉杆朝向 / 告示牌旋转等）在导出时还原为现代资源名与 `Properties`，门的上半朝向按相邻半块补齐；否则旧版世界里的楼梯、门、床、作物会全部退化为默认状态 |
 | **一键自检** | `python main.py --doctor`：Python / 数据表 / 端口 / JDK / agent 逐项检查，问题截图即可求助 |
 | **动态世界高度** | 主世界 24 节 / 下界末地 16 节 / 模组可更多，自动适配 |
@@ -560,9 +560,33 @@ ruff check .
   按同坐标已有实体继承（无实体可继承的更新会被丢弃并记 debug 日志）
 - **实体是「看到过的快照」**：类型/坐标/朝向/UUID（1.13+）+ 装备（HandItems/
   ArmorItems）+ 生物血量 + 展示框内容与朝向（Facing/ItemRotation）+ 最后一次已知
-  速度（`Motion`）（装备与元数据需要该版本的 protocol.json，
-  目前覆盖 36 个正式版本；777/26.3 无独立数据目录，用 26.1）；已离开视野的实体若未收到
-  销毁包会留在快照里
+  速度（`Motion`）+ 掉落物 `Item` + `CustomName`/`CustomNameVisible` + `Invisible`/
+  `Glowing`/`Silent`/`NoGravity` + 生物 `PersistenceRequired`（装备与元数据需要该版本的
+  protocol.json，目前覆盖 36 个正式版本；777/26.3 无独立数据目录，用 26.1）；
+  已离开视野的实体若未收到销毁包会留在快照里。同一世界多次会话的 `entities/`
+  区域文件**按 UUID 合并**（与 `structures.json` 的跨会话累积一致）：
+  上一轮捕获的实体会保留，因此快照反映「累计看到过什么」，不反映实体是否已死亡。
+  **血量缺元数据时为 1 HP**：没收到血量元数据的生物按原版缺省值落盘，
+  一碰就死；宁可如此也不写一个猜出来的值（生物最大血量要靠属性包，暂未接入）。
+- **实体与物品保真度：已审计但本轮未做的缺口（附理由）**
+  - **1.20.5+ 物品组件只保 `custom_data`**：附魔、自定义名称、lore、耐久（`damage`）、
+    药水内容、**潜影盒/收纳袋内容**目前都不落盘，物品 id 与数量保真。
+    不做逐组件迁移的理由：线上组件与磁盘 `components` 的 104 种形状并非一一对应
+    （`enchantments`、`equippable` 等结构随小版本变过），**映射错会让整件物品解码
+    失败变空气**，比现在「留下物品但剥掉附魔」更糟。可行路径是先白名单
+    `custom_name`/`item_name`/`lore`/`damage`/`max_damage`/`unbreakable`/`custom_data`
+    这 7 个形状确定的组件，其余丢弃，并加「任一映射失败 → 整件回退旧格式」的兜底。
+  - **玩家背包 / 末影箱不捕获**：要接 `Set Player Inventory` 与 `Set Slot(window=0)`，
+    还要写 `playerdata/<uuid>.dat`（`Inventory`/`EnderItems`/`Pos`/`Health`），
+    工作量约等于半个新模块。
+  - **村民交易为空**：`Trade List` 包未接（`Offers.Recipes` 的
+    `buy`/`buyB`/`sell`/`maxUses`/`xp` 字段多），且要同时取 `villager_data`
+    元数据（职业/等级）才有意义。
+  - **载具/乘客/拴绳丢失**：`Set Passengers` 与 `Attach Entity` 未接，
+    导出后船上的生物、拴着的动物会分离；需要 flush 时按 eid 关系重排实体。
+  - **马/羊驼物品栏丢失**：`Open Horse Window` 未接（马鞍/马铠/箱子内容）。
+  - **羊颜色 / 驯服与主人 / 盔甲架姿势**：元数据索引随版本漂移
+    （羊 17、狼 17–21、盔甲架 15–21），必须按版本表取，猜错比不写更糟。
 - **红石机器/矿车（关机状态）的保真度**：
   - **红石结构完全保真**：中继器 `delay`/`locked`/`facing`、比较器 `mode`、活塞
     `extended`/`facing`、红石线四向连接与 `power`、侦测器/铁轨/发射器朝向等

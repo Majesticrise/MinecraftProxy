@@ -1458,7 +1458,8 @@ class ProtocolParser:
         if self.entity_tracker.count:
             try:
                 await self.entity_tracker.flush(
-                    world_dir, self.data_version, extractor.save_entity_chunk)
+                    world_dir, self.data_version, extractor.save_entity_chunk,
+                    block_registry=self.registry)
             except Exception as exc:
                 logger.error(f"实体快照写盘失败: {exc}")
         # 还没等到区块重发的方块实体更新：直接合并进已落盘的区块

@@ -998,9 +998,29 @@ class ChunkExtractor:
     async def save_entity_chunk(
         self, compressed_nbt: bytes, chunk_x: int, chunk_z: int, dimension: Any = 0
     ) -> bool:
-        """写入 entities/ 区域文件（实体快照，1.17+ 独立目录）"""
+        """写入 entities/ 区域文件（实体快照，1.17+ 独立目录）。
+
+        同一世界多次会话时**按 UUID 合并**而不是整段覆盖：否则第二次会话
+        会把第一次捕获、但本次没再出现的实体（走远了、区块没再下发）抹掉。
+        """
         if not compressed_nbt:
             return False
+
+        def mutate(raw: bytes) -> bytes:
+            # 永不返回 None：这样 read_modify_write 返回 False 只意味着
+            # 「该实体区块还不存在」，调用方据此回退到新建写入。
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return compressed_nbt
+            if not isinstance(root, dict):
+                return compressed_nbt
+            merged = _merge_entity_root(root, compressed_nbt)
+            return merged if merged is not None else compressed_nbt
+        merged = await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate, subdir="entities")
+        if merged:
+            return True
         return await self.anvil_writer.save_chunk(
             chunk_x, chunk_z, compressed_nbt, dimension, subdir="entities")
 
@@ -1097,6 +1117,68 @@ class ChunkExtractor:
 # 双箱（大箱子）的两个朝向属性值：左半格在窗口物品列表的前 27 格
 _DOUBLE_CHEST_BLOCKS = ("minecraft:chest", "minecraft:trapped_chest")
 _CHEST_HALF_SLOTS = 27
+
+
+def _entity_uuid_key(entity: Any) -> Any:
+    """实体的去重键：UUID（IntArray）。没有 UUID 时用 (x,y,z,id) 兜底。"""
+    if not isinstance(entity, dict):
+        return None
+    uid = entity.get("UUID")
+    if isinstance(uid, (list, tuple)) and len(uid) == 4:
+        return ("uuid", tuple(int(v) for v in uid))
+    try:
+        pos = entity.get("Pos")
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+            return None
+        return ("pos", str(entity.get("id")),
+                round(float(pos[0]), 3), round(float(pos[1]), 3),
+                round(float(pos[2]), 3))
+    except Exception:
+        return None
+
+
+def _merge_entity_root(old_root: dict, compressed_new: bytes) -> bytes | None:
+    """把新实体区块合并进旧实体区块（按 UUID 去重，新数据覆盖旧的）。
+
+    会话之间会重复捕获同一实体，也会捕获到新实体；直接覆盖写入会让上一轮
+    的实体凭空消失。合并策略与 structures.json 的跨会话累积一致：
+      * 旧条目保持原顺序在前；
+      * 新条目若 UUID 已存在则**原位替换**（本次坐标更新）；
+      * 否则追加到末尾。
+    返回 None 表示新数据无法解析（调用方回退到整段覆盖）。
+    """
+    import zlib
+
+    try:
+        new_root, _end = nbt.parse_named_tag(zlib.decompress(compressed_new), 0)
+    except Exception:
+        return None
+    if not isinstance(new_root, dict):
+        return None
+    new_entities = new_root.get("Entities")
+    if not isinstance(new_entities, list):
+        return None
+    old_entities = old_root.get("Entities")
+    if not isinstance(old_entities, list):
+        old_entities = []
+
+    merged: list[Any] = list(old_entities)
+    index: dict[Any, int] = {}
+    for position, entity in enumerate(merged):
+        key = _entity_uuid_key(entity)
+        if key is not None and key not in index:
+            index[key] = position
+    for entity in new_entities:
+        key = _entity_uuid_key(entity)
+        if key is not None and key in index:
+            merged[index[key]] = entity
+        else:
+            if key is not None:
+                index[key] = len(merged)
+            merged.append(entity)
+
+    old_root["Entities"] = merged
+    return zlib.compress(nbt.build_root(old_root, ""), 6)
 
 
 def _merge_items_into_root(root: dict, x: int, y: int, z: int, items: list) -> bool:

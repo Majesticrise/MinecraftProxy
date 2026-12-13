@@ -305,6 +305,155 @@ def test_entities():
     asyncio.run(run())
 
 
+# ---------------------------------------------------------------- 实体细节
+class _StubEvaluator:
+    """只回放一份预设元数据的最小求值器（不解析真实字节）"""
+
+    def __init__(self, value):
+        self._value = value
+
+    def has_type(self, _name):
+        return True
+
+    def read_by_name(self, buf, _name):
+        buf.read_rest()          # 让调用方的 buf.at_end() 成立
+        return self._value
+
+
+def _meta_packet(eid, entries):
+    return write_varint(eid) + b"\x00"
+
+
+def test_entity_metadata_details():
+    """掉落物 Item / 标志位 / 自定义名称 / 静音 / 无重力"""
+    tracker = EntityTracker()
+    names = {5: "minecraft:item", 50: "minecraft:zombie"}
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+
+    def spawn(eid, etype):
+        return (write_varint(eid) + uid + write_varint(etype)
+                + struct.pack(">ddd", 0.0, 64.0, 0.0)
+                + b"\x00\x00\x00" + write_varint(0)
+                + struct.pack(">hhh", 0, 0, 0))
+
+    check(tracker.on_spawn_entity(spawn(1, 5), names), "掉落物实体已捕获")
+    check(tracker.on_spawn_entity(spawn(2, 50), names), "僵尸已捕获")
+
+    # 掉落物：元数据里第一个 item_stack 就是内容物品
+    dropped = _StubEvaluator({"entityId": 1, "metadata": [
+        {"key": 8, "type": "item_stack",
+         "value": {"itemCount": 3, "itemId": 5, "components": []}},
+    ]})
+    check(tracker.on_entity_metadata(_meta_packet(1, None),
+                                     {5: "minecraft:diamond"}, dropped),
+          "掉落物元数据解析")
+    record = tracker._entities[1][1]
+    check(record.extra.get("item", {}).get("id") == "minecraft:diamond",
+          "掉落物 Item.id")
+    check(int(record.extra["item"]["Count"]) == 3, "掉落物数量")
+
+    # 僵尸：隐形 + 发光 + 名牌 + 静音 + 无重力
+    meta = _StubEvaluator({"entityId": 2, "metadata": [
+        {"key": 0, "type": "byte", "value": 0x60},
+        {"key": 2, "type": "optional_component", "value": {"text": "Bess"}},
+        {"key": 3, "type": "boolean", "value": True},
+        {"key": 4, "type": "boolean", "value": True},
+        {"key": 5, "type": "boolean", "value": True},
+        {"key": 9, "type": "float", "value": 17.5},
+    ]})
+    check(tracker.on_entity_metadata(_meta_packet(2, None), {}, meta),
+          "通用元数据解析")
+    zombie = tracker._entities[2][1]
+    check(zombie.extra.get("invisible") is True, "Invisible 标志位")
+    check(zombie.extra.get("glowing") is True, "Glowing 标志位")
+    check(zombie.extra.get("silent") is True, "Silent")
+    check(zombie.extra.get("no_gravity") is True, "NoGravity")
+    check(zombie.extra.get("custom_name_visible") is True, "CustomNameVisible")
+    check(zombie.extra.get("health") == 17.5, "血量不受影响")
+
+    nbt_zombie = _entity_nbt(zombie, 5023)
+    check(str(nbt_zombie["CustomName"]["text"]) == "Bess", "CustomName 为 NBT 组件")
+    check(int(nbt_zombie["Invisible"]) == 1, "写盘 Invisible=1")
+    check(int(nbt_zombie["Glowing"]) == 1, "写盘 Glowing=1")
+    check(int(nbt_zombie["Silent"]) == 1, "写盘 Silent=1")
+    check(int(nbt_zombie["NoGravity"]) == 1, "写盘 NoGravity=1")
+    check(int(nbt_zombie["CustomNameVisible"]) == 1, "写盘 CustomNameVisible=1")
+    check(float(nbt_zombie["Health"]) == 17.5, "写盘 Health")
+    check(int(nbt_zombie["PersistenceRequired"]) == 1, "生物带 PersistenceRequired")
+
+    # 1.20.4 及更早：文本组件是 JSON 字符串，必须原样写回字符串
+    legacy = EntityRecord("minecraft:pig", uid, 0.0, 64.0, 0.0, 0, 0)
+    legacy.extra["custom_name"] = ("json", '{"text":"Bob"}')
+    entry = _entity_nbt(legacy, 3955)
+    check(isinstance(entry["CustomName"], str), "旧版 CustomName 是字符串")
+    check(str(entry["CustomName"]) == '{"text":"Bob"}', "旧版 CustomName 原样保留")
+
+    # 玩家不写 PersistenceRequired（玩家存档在 playerdata，不靠这个）
+    player = EntityRecord("minecraft:player", uid, 0.0, 64.0, 0.0, 0, 0)
+    check("PersistenceRequired" not in _entity_nbt(player, 5023), "玩家不写该键")
+
+
+def test_entity_cross_session_merge():
+    """同一世界两次会话：entities 区块按 UUID 合并，不互相覆盖"""
+    uid_a = bytes.fromhex("00112233445566778899aabbccddeeff")
+    uid_b = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+
+    def rec(uid, x):
+        return EntityRecord("minecraft:cow", uid, x, 64.0, 0.0, 0, 0)
+
+    async def run():
+        with tempfile.TemporaryDirectory(prefix="entmerge_") as tmp:
+            extractor = ChunkExtractor(tmp)
+            first = EntityTracker()
+            first._remember(1, "minecraft:cow", uid_a, 1.0, 64.0, 1.0, 0, 0)
+            check(await first.flush(tmp, 5023, extractor.save_entity_chunk) == 1,
+                  "第一次会话写入 1 个实体")
+
+            second = EntityTracker()
+            second._remember(7, "minecraft:cow", uid_a, 5.0, 64.0, 5.0, 0, 0)
+            second._remember(8, "minecraft:sheep", uid_b, 6.0, 64.0, 6.0, 0, 0)
+            check(await second.flush(tmp, 5023, extractor.save_entity_chunk) == 2,
+                  "第二次会话写入 2 个实体")
+
+            root = await _read_root(extractor, 0, 0, subdir="entities")
+            check(root is not None, "实体区块可读回")
+            entities = list(root["Entities"])
+            check(len(entities) == 2, f"合并后 2 个实体 (got {len(entities)})")
+            cow = [e for e in entities if str(e["id"]) == "minecraft:cow"]
+            check(len(cow) == 1, "同 UUID 只留一条")
+            check(list(cow[0]["Pos"]) == [5.0, 64.0, 5.0], "同 UUID 用本次坐标")
+            check(any(str(e["id"]) == "minecraft:sheep" for e in entities),
+                  "新实体已追加")
+
+    asyncio.run(run())
+
+
+def test_falling_block_state():
+    """落沙：objectData 还原成 BlockState；没有注册表时不写该键"""
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+
+    class _State:
+        name = "minecraft:sand"
+        properties = {"stage": "0"}
+
+    class _Registry:
+        def name_for(self, state_id):
+            return _State() if state_id == 12 else None
+
+    rec = EntityRecord("minecraft:falling_block", uid, 0.0, 64.0, 0.0, 0, 0,
+                       object_data=12)
+    entry = _entity_nbt(rec, 5023, _Registry())
+    check(str(entry["BlockState"]["Name"]) == "minecraft:sand", "BlockState.Name")
+    check(str(entry["BlockState"]["Properties"]["stage"]) == "0",
+          "BlockState.Properties")
+    check("BlockState" not in _entity_nbt(rec, 5023), "无注册表时不写 BlockState")
+    # 状态 id 查不到也不写（写错方块比不写更糟）
+    unknown = EntityRecord("minecraft:falling_block", uid, 0.0, 64.0, 0.0, 0, 0,
+                           object_data=9999)
+    check("BlockState" not in _entity_nbt(unknown, 5023, _Registry()),
+          "未知状态 id 不写 BlockState")
+
+
 # ---------------------------------------------------------------- 位置/出生点
 def test_uuid_high_bit():
     """UUID 任一分组最高位为 1 时，NBT IntArray 必须按有符号写入（回归 struct.error）"""
@@ -369,6 +518,9 @@ def main() -> int:
     test_block_entity_update_merge()
     test_maps()
     test_entities()
+    test_entity_metadata_details()
+    test_entity_cross_session_merge()
+    test_falling_block_state()
     test_uuid_high_bit()
     test_position_and_spawn()
     test_doctor()
