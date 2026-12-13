@@ -103,6 +103,77 @@ def _parse_window_items_evaluated(payload, item_names, evaluator) -> WindowConte
         return None
 
 
+def parse_trade_list(
+    payload: bytes,
+    item_names: dict[int, str],
+    evaluator: Any = None,
+) -> tuple[int, list[dict[str, Any]]] | None:
+    """解析 Trade List（村民交易），返回 (window_id, trades)。
+
+    没有求值器时返回 None——交易条目的组件匹配结构（`ExactComponentMatcher`）
+    靠猜必然错位，宁可放弃也不产生半截数据。
+
+    每条 trade 归一化成：
+      buy / buy_b / sell（Anvil 物品结构或 None）、uses、max_uses、xp、
+      price_multiplier、special_price、demand
+    """
+    if evaluator is None or not evaluator.has_type("packet_trade_list"):
+        return None
+    try:
+        buf = PacketBuffer(payload)
+        value = evaluator.read_by_name(buf, "packet_trade_list")
+        if not buf.at_end() or not isinstance(value, dict):
+            return None
+        window_id = int(value.get("windowId", -1))
+        raw_trades = value.get("trades")
+        if not isinstance(raw_trades, list) or len(raw_trades) > MAX_SLOTS:
+            return None
+        from .protocol_json import slot_to_item
+
+        trades: list[dict[str, Any]] = []
+        for raw in raw_trades:
+            if not isinstance(raw, dict):
+                continue
+            input1 = raw.get("inputItem1")
+            if not isinstance(input1, dict):
+                continue
+            buy = slot_to_item({
+                "itemCount": input1.get("itemCount"),
+                "itemId": input1.get("itemId"),
+                "components": input1.get("components"),
+            }, item_names)
+            sell = slot_to_item(raw.get("outputItem"), item_names)
+            if not buy or not sell:
+                continue      # 结构不认识的条目整条跳过，不写半个交易
+            buy_b = None
+            input2 = raw.get("inputItem2")
+            if isinstance(input2, dict):
+                buy_b = slot_to_item({
+                    "itemCount": input2.get("itemCount"),
+                    "itemId": input2.get("itemId"),
+                    "components": input2.get("components"),
+                }, item_names)
+            max_uses = int(raw.get("maximumNbTradeUses", 0) or 0)
+            uses = int(raw.get("nbTradeUses", 0) or 0)
+            if raw.get("tradeDisabled"):
+                # 已锁定的交易：把次数打满，导出后显示为「已售罄」
+                uses = max(uses, max_uses)
+            trades.append({
+                "buy": buy,
+                "buy_b": buy_b or None,
+                "sell": sell,
+                "uses": uses,
+                "max_uses": max_uses,
+                "xp": int(raw.get("xp", 0) or 0),
+                "price_multiplier": float(raw.get("priceMultiplier", 0.0) or 0.0),
+                "special_price": int(raw.get("specialPrice", 0) or 0),
+                "demand": int(raw.get("demand", 0) or 0),
+            })
+        return window_id, trades
+    except Exception:
+        return None
+
+
 def parse_set_slot(
     payload: bytes,
     protocol_version: int | None,

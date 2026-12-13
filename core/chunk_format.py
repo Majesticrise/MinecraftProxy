@@ -2255,3 +2255,106 @@ def build_chunk_nbt(
 def compress_chunk_nbt(raw_nbt: bytes) -> bytes:
     """使用 zlib 压缩（Anvil 压缩类型 2）"""
     return zlib.compress(raw_nbt, 6)
+
+
+# --------------------------------------------------------------------------
+# Chunk Biomes（1.19.4+ 的生物群系增量更新）
+# --------------------------------------------------------------------------
+def _unpack_chunk_pos(packed: int) -> tuple[int, int]:
+    """packedChunkPos：高 32 位是 x，低 32 位是 z（均有符号）"""
+    x = packed >> 32
+    z = packed & 0xFFFFFFFF
+    if z >= 0x80000000:
+        z -= 0x100000000
+    return x, z
+
+
+def parse_chunk_biomes(
+    payload: bytes,
+    section_count: int,
+    has_data_length: bool = True,
+) -> list[tuple[int, int, list[list[int]]]] | None:
+    """解析 `Chunk Biomes` 包 -> [(chunk_x, chunk_z, [每节 64 个 biome id])]
+
+    正常区块下发的 `chunkData` 里已经带生物群系调色板，这个包是**增量更新**
+    （`/fillbiome`、数据包重载）。解析不通就返回 None：宁可忽略，也不写错群系。
+    """
+    try:
+        buf = PacketBuffer(payload)
+        count = buf.read_varint()
+        if count < 0 or count > 4096:
+            return None
+        result: list[tuple[int, int, list[list[int]]]] = []
+        for _ in range(count):
+            chunk_x, chunk_z = _unpack_chunk_pos(buf.read_long())
+            length = buf.read_varint()
+            if length < 0 or length > buf.remaining:
+                return None
+            blob = PacketBuffer(buf.read(length))
+            sections: list[list[int]] = []
+            for _section in range(max(0, section_count)):
+                values, _palette, _bits, _single = _read_paletted_container(
+                    blob, SECTION_BIOME_COUNT, 1, 7, has_data_length)
+                sections.append(values)
+            result.append((chunk_x, chunk_z, sections))
+        return result
+    except Exception:
+        return None
+
+
+def apply_biome_override(chunk: ParsedChunk, sections: list[list[int]]) -> int:
+    """把群系覆盖写进内存里的 ParsedChunk（区块尚未落盘时用），返回改动节数"""
+    changed = 0
+    for index, values in enumerate(sections):
+        if index >= len(chunk.sections) or not values:
+            continue
+        section = chunk.sections[index]
+        if list(section.biomes) == list(values):
+            continue
+        section.biomes = list(values)
+        section.biome_palette = sorted(set(values))
+        section.biome_bits = _bits_for_palette(len(section.biome_palette), 1)
+        section.biome_single = (values[0] if len(section.biome_palette) == 1 else None)
+        changed += 1
+    return changed
+
+
+def patch_chunk_root_biomes(
+    root: dict[str, Any],
+    sections: list[list[int]],
+    biome_registry: Any = None,
+    normalize_biomes: bool = False,
+    min_section_y: int = 0,
+) -> bool:
+    """在**已落盘**的区块 NBT 上替换生物群系（就地修改 `root`）。
+
+    磁盘上的 `sections[].biomes` 是 `{palette: List[String], data: LongArray}`，
+    调色板存的是资源名。这里直接复用 `_build_biomes` 重建该复合。
+    """
+    raw_sections = root.get("sections")
+    if not isinstance(raw_sections, list):
+        return False
+    by_y: dict[int, dict[str, Any]] = {}
+    for section in raw_sections:
+        if not isinstance(section, dict):
+            continue
+        y_value = section.get("Y")
+        if isinstance(y_value, (int, float)):
+            by_y[int(y_value)] = section
+    if not by_y:
+        return False
+
+    changed = False
+    for index, values in enumerate(sections):
+        section = by_y.get(min_section_y + index)
+        if section is None or not values:
+            continue
+        probe = ChunkSection(
+            block_count=-1, fluid_count=0, block_states=[], biomes=list(values),
+            biome_palette=sorted(set(values)),
+            biome_bits=_bits_for_palette(len(set(values)), 1),
+            biome_single=(values[0] if len(set(values)) == 1 else None),
+        )
+        section["biomes"] = _build_biomes(probe, biome_registry, normalize_biomes)
+        changed = True
+    return changed

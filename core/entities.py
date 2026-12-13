@@ -49,6 +49,21 @@ _ITEM_TYPE = "minecraft:item"
 # 落沙：objectData 就是方块状态 id
 _FALLING_BLOCK_TYPE = "minecraft:falling_block"
 
+# 村民职业/类型：线上是注册表数字 id，磁盘要资源名。
+# 顺序取自原版内置注册表（VillagerProfession 静态字段声明顺序，1.14 起稳定）。
+# 越界一律放弃，宁可少写也不写错职业——写错会让村民变成另一种职业。
+_VILLAGER_PROFESSIONS = (
+    "none", "armorer", "butcher", "cartographer", "cleric", "farmer",
+    "fisherman", "fletcher", "leatherworker", "librarian", "stone_mason",
+    "nitwit", "shepherd", "toolsmith", "weaponsmith",
+)
+_VILLAGER_TYPES = ("desert", "jungle", "plains", "savanna", "snow", "swamp", "taiga")
+_VILLAGER_TYPE = "minecraft:villager"
+# 1.14（477）起才有 VillagerData 这套结构
+VERSION_VILLAGER_DATA_MIN = 477
+# 1.20.5（3837）起物品改用 count/components，交易条目跟着变
+VERSION_ITEM_COMPONENTS_MIN = 3837
+
 # 装备槽 -> Anvil 键（HandItems=[主手,副手], ArmorItems=[靴,腿,胸,头]）
 _EQUIPMENT_SLOTS = {0: "hand", 1: "offhand", 2: "feet", 3: "legs", 4: "chest", 5: "head"}
 
@@ -513,9 +528,46 @@ class EntityTracker:
                         record.extra["silent"] = bool(meta.get("value"))
                     elif key == _NO_GRAVITY_INDEX:
                         record.extra["no_gravity"] = bool(meta.get("value"))
+                elif mtype == "villager_data":
+                    villager = meta.get("value")
+                    if isinstance(villager, dict):
+                        record.extra["villager_data"] = (
+                            int(villager.get("villagerType", 0) or 0),
+                            int(villager.get("villagerProfession", 0) or 0),
+                            int(villager.get("level", 0) or 0),
+                        )
             return True
         except Exception:
             return False
+
+    def on_entity_attributes(self, entity_id: int,
+                             properties: list[dict[str, Any]]) -> bool:
+        """Update Attributes：只留最大血量，用作血量兜底"""
+        entry = self._entities.get(int(entity_id))
+        if entry is None:
+            return False
+        _dimension, record = entry
+        for prop in properties:
+            if not isinstance(prop, dict):
+                continue
+            key = prop.get("key")
+            if isinstance(key, str) and key.endswith("max_health"):
+                value = prop.get("value")
+                if isinstance(value, (int, float)) and value > 0:
+                    record.extra["max_health"] = float(value)
+                    return True
+        return False
+
+    def on_trade_list(self, entity_id: int, trades: list[dict[str, Any]]) -> bool:
+        """Trade List：把村民交易挂到对应实体上（导出后写 Offers）"""
+        entry = self._entities.get(int(entity_id))
+        if entry is None:
+            return False
+        if not trades:
+            return False
+        _dimension, record = entry
+        record.extra["offers"] = list(trades)
+        return True
 
     def on_spawn_mob_legacy(self, payload: bytes,
                             entity_names: dict[int, str]) -> bool:
@@ -854,6 +906,52 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
         elif encoding == "nbt" and isinstance(value, dict):
             entry["CustomName"] = nbt.compound(value)
 
+    # ---- 村民：职业/类型/等级 + 交易 ----
+    villager = rec.extra.get("villager_data")
+    profession_name = None
+    if isinstance(villager, tuple) and len(villager) == 3:
+        type_id, profession_id, level = villager
+        if 0 <= profession_id < len(_VILLAGER_PROFESSIONS):
+            profession_name = _VILLAGER_PROFESSIONS[profession_id]
+            type_name = (_VILLAGER_TYPES[type_id]
+                         if 0 <= type_id < len(_VILLAGER_TYPES) else "plains")
+            entry["VillagerData"] = nbt.compound({
+                "type": nbt.String(f"minecraft:{type_name}"),
+                "profession": nbt.String(f"minecraft:{profession_name}"),
+                "level": nbt.Int(max(1, min(5, level))),
+            })
+        else:
+            logger.debug(
+                f"村民职业 id {profession_id} 超出内置表，已跳过 VillagerData")
+    offers = rec.extra.get("offers")
+    # 村民必须职业可用才能写交易：profession == none 时原版打不开交易界面；
+    # 职业 id 越界时同样如此（写一个猜的职业比不写更糟）。
+    # 非村民（流浪商人）没有 VillagerData，直接写 Offers。
+    is_villager = rec.type_name == _VILLAGER_TYPE
+    profession_usable = profession_name is not None and profession_name != "none"
+    if offers and (profession_usable or not is_villager):
+        recipes = []
+        for trade in offers:
+            buy = _trade_item(trade.get("buy"), data_version)
+            sell = _trade_item(trade.get("sell"), data_version)
+            if buy is None or sell is None:
+                continue
+            recipe: dict[str, Any] = {"buy": buy, "sell": sell}
+            buy_b = _trade_item(trade.get("buy_b"), data_version)
+            if buy_b is not None:
+                recipe["buyB"] = buy_b
+            recipe["maxUses"] = nbt.Int(int(trade.get("max_uses", 0)))
+            recipe["uses"] = nbt.Int(int(trade.get("uses", 0)))
+            recipe["xp"] = nbt.Int(int(trade.get("xp", 0)))
+            recipe["priceMultiplier"] = nbt.Float(
+                float(trade.get("price_multiplier", 0.0)))
+            recipe["specialPrice"] = nbt.Int(int(trade.get("special_price", 0)))
+            recipe["demand"] = nbt.Int(int(trade.get("demand", 0)))
+            recipes.append(nbt.compound(recipe))
+        if recipes:
+            entry["Offers"] = nbt.compound({
+                "Recipes": nbt.List(nbt.TAG_COMPOUND, recipes)})
+
     # ---- 附加信息（装备 / 血量 / 展示框内容 / 掉落物）----
     equipment = rec.extra.get("equipment")
     if equipment:
@@ -869,6 +967,13 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
     health = rec.extra.get("health")
     if isinstance(health, float):
         entry["Health"] = nbt.Float(health)
+    else:
+        # 没收到血量元数据时用最大血量兜底：原版缺省是 1.0，生物一碰就死。
+        # 不写 Attributes——属性名在 1.21.2 改过（generic.max_health ->
+        # max_health），写错会让整个实体解析失败，而这里只需要一个数。
+        max_health = rec.extra.get("max_health")
+        if isinstance(max_health, float) and max_health > 0:
+            entry["Health"] = nbt.Float(max_health)
     frame_item = rec.extra.get("frame_item")
     if frame_item:
         entry["Item"] = nbt.compound(frame_item)
@@ -895,6 +1000,35 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
         entry.setdefault("Invisible", nbt.Byte(0))
         if "glow_item_frame" not in rec.type_name:
             entry["Fixed"] = nbt.Byte(0)
+    return entry
+
+
+def _trade_item(item: Any, data_version: int) -> dict[str, Any] | None:
+    """把内部物品结构转成交易条目要的形状（1.20.5 前后不同）"""
+    if not isinstance(item, dict):
+        return None
+    item_id = item.get("id")
+    if item_id is None:
+        return None
+    try:
+        count = int(item.get("Count", 1))
+    except Exception:
+        count = 1
+    count = max(1, min(64, count))
+    tag = item.get("tag")
+    if data_version >= VERSION_ITEM_COMPONENTS_MIN:
+        entry: dict[str, Any] = {
+            "id": nbt.String(str(item_id)),
+            "count": nbt.Int(count),
+        }
+        if isinstance(tag, dict) and tag:
+            # 1.20.5+ 没有 tag 了；原版升级器也是把整块 tag 塞进 custom_data
+            entry["components"] = nbt.compound({
+                "minecraft:custom_data": nbt.compound(tag)})
+        return entry
+    entry = {"id": nbt.String(str(item_id)), "Count": nbt.Byte(count)}
+    if isinstance(tag, dict) and tag:
+        entry["tag"] = nbt.compound(tag)
     return entry
 
 

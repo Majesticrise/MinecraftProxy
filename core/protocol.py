@@ -30,12 +30,14 @@ from .block_registry import (
 )
 from .chunk_format import (
     ParsedChunk,
+    apply_biome_override,
     apply_block_changes_to_chunk,
     apply_light_update,
     build_chunk_nbt,
     compress_chunk_nbt,
     parse_block_entity_data_packet,
     parse_caves_chunk_data_packet,
+    parse_chunk_biomes,
     parse_chunk_data_packet,
     parse_flattened_chunk_data_packet,
     parse_legacy_block_entity_data_packet,
@@ -48,6 +50,7 @@ from .chunk_format import (
 from .containers import (
     container_entity_id,
     parse_set_slot,
+    parse_trade_list,
     parse_window_items,
 )
 from .data_tables import load_name_map
@@ -357,6 +360,12 @@ class ProtocolParser:
         # 容器坐标关联：最近的右键/开箱候选 -> Open Screen 分配的窗口
         self._container_candidate: tuple[int, int, int] | None = None
         self._window_pos: dict[int, tuple[int, int, int]] = {}
+        # 最近一次右键的实体（serverbound Use Entity）。Open Window 不带实体 id，
+        # 靠它把「村民交易窗口」绑回具体村民。
+        self._interact_candidate: int | None = None
+        self._window_entity: dict[int, int] = {}
+        # Chunk Biomes 的群系覆盖：(维度, 区块x, 区块z) -> 每节 64 个 biome id
+        self._biome_overrides: dict[tuple[str, int, int], list[list[int]]] = {}
         # 打开中的容器窗口会话：window_id -> {pos, items}
         # （Window Items 建立基线，Set Slot 增量更新，Close Window 落盘）
         self._window_sessions: dict[int, dict[str, Any]] = {}
@@ -1107,17 +1116,70 @@ class ProtocolParser:
     _on_block_place = _on_use_item_on   # 精确表里 1.21.x 的名字
 
     def _on_open_window(self, payload: bytes) -> None:
-        """Open Screen / Open Window：把最近的候选坐标绑定到该窗口 id"""
+        """Open Screen / Open Window：把最近的候选坐标/实体绑定到该窗口 id"""
         try:
             buf = PacketBuffer(payload)
             window_id = buf.read_varint()  # UByte 与 VarInt 单字节编码等价
             if self._container_candidate is not None:
                 self._window_pos[window_id] = self._container_candidate
                 self._container_candidate = None
+            if self._interact_candidate is not None:
+                # 村民交易窗口没有实体 id，用「最近右键的实体」补上
+                self._window_entity[window_id] = self._interact_candidate
+                self._interact_candidate = None
         except Exception:
             pass
 
     _on_open_screen = _on_open_window
+
+    def _on_use_entity(self, payload: bytes) -> None:
+        """serverbound Use Entity：记住最近右键的实体（交易窗口配对用）"""
+        try:
+            buf = PacketBuffer(payload)
+            target = buf.read_varint()
+            mouse = buf.read_varint()
+            if mouse in (0, 2):      # 0=交互, 2=交互在指定位置
+                self._interact_candidate = target
+        except Exception:
+            pass
+
+    _on_interact = _on_use_entity
+
+    def _on_entity_attributes(self, payload: bytes) -> None:
+        """Update Attributes：取最大血量做血量兜底（属性名由求值器的 mapper 解析）"""
+        evaluator = self._proto_evaluator
+        if evaluator is None or not evaluator.has_type("packet_entity_update_attributes"):
+            return
+        try:
+            buf = PacketBuffer(payload)
+            value = evaluator.read_by_name(buf, "packet_entity_update_attributes")
+            if not buf.at_end() or not isinstance(value, dict):
+                return
+            properties = value.get("properties")
+            if not isinstance(properties, list):
+                return
+            self.entity_tracker.on_entity_attributes(
+                int(value.get("entityId", 0)), properties)
+        except Exception:
+            pass
+
+    _on_update_attributes = _on_entity_attributes
+
+    def _on_trade_list(self, payload: bytes) -> None:
+        """Trade List：村民交易 -> 挂到对应实体，导出时写 Offers"""
+        parsed = parse_trade_list(
+            payload, self._items_table(), evaluator=self._proto_evaluator)
+        if parsed is None:
+            return
+        window_id, trades = parsed
+        entity_id = self._window_entity.get(window_id)
+        if entity_id is None:
+            return
+        try:
+            self.entity_tracker.on_trade_list(entity_id, trades)
+            logger.debug(f"村民交易: 实体 {entity_id} 共 {len(trades)} 条")
+        except Exception:
+            logger.debug("村民交易挂载失败", exc_info=True)
 
     def _emit_container_items(self, window_id: int) -> None:
         """把窗口会话里的当前物品合并进方块实体（Set Slot 更新 / 关窗时调用）。
@@ -1200,6 +1262,7 @@ class ProtocolParser:
             self._emit_container_items(window_id)
             self._window_sessions.pop(window_id, None)
             self._window_pos.pop(window_id, None)
+        self._window_entity.pop(window_id, None)
 
     def _on_map(self, payload: bytes) -> None:
         """Map Data：地图画的增量色板"""
@@ -1495,12 +1558,37 @@ class ProtocolParser:
 
         # 未打开过的容器：内容拿不到，提醒用户补开（红石机器尤其需要）
         try:
-            self._report_unopened_containers()
+            self._report_unopened_containers(extractor)
         except Exception as exc:
             logger.debug(f"容器覆盖统计失败: {exc}")
 
         # 结构识别收尾：聚类 -> 写 structures.json -> 回填 structures.starts
         await self._finalize_structures(extractor)
+
+        # 容器补丁落盘：下次会话重发同一区块时才能把物品合并回去
+        try:
+            extractor.save_container_sidecar()
+        except Exception as exc:
+            logger.debug(f"容器补丁落盘失败: {exc}")
+
+        # 群系覆盖兜底：区块若已落盘且此后没再下发，就地改区块 NBT
+        if self._biome_overrides:
+            await self._flush_biome_overrides(extractor)
+
+    async def _flush_biome_overrides(self, extractor) -> None:
+        written = 0
+        for (dimension, chunk_x, chunk_z), sections in list(
+                self._biome_overrides.items()):
+            try:
+                if await extractor.apply_biome_override(
+                        dimension, chunk_x, chunk_z, sections,
+                        self.biome_registry, self.min_section_y):
+                    written += 1
+            except Exception as exc:
+                logger.debug(
+                    f"群系覆盖写盘失败 ({chunk_x}, {chunk_z}): {exc}")
+        if written:
+            logger.info(f"生物群系: 已补写 {written} 个区块")
 
     def _dominant_biome(self, chunk: ParsedChunk) -> str | None:
         """区块内出现最多的生物群系（用于结构变体判定）"""
@@ -1776,11 +1864,17 @@ class ProtocolParser:
                 continue
             self._seen_containers[key] = name
 
-    def _report_unopened_containers(self) -> None:
-        """收尾提示：哪些容器整场会话都没打开过（内容无法获取）"""
+    def _report_unopened_containers(self, extractor=None) -> None:
+        """收尾提示：哪些容器整场会话都没打开过（内容无法获取）
+
+        已经在上个会话抓到的容器（`containers.json` 里有补丁）不算未捕获，
+        否则会催用户重开一个其实已经有内容的箱子。
+        """
         unopened = sorted(
             pos for pos in self._seen_containers
             if pos not in self._opened_containers
+            and not (extractor is not None and extractor.has_container_patch(
+                self.dimension_name, *pos))
         )
         if not unopened:
             return
@@ -1790,6 +1884,23 @@ class ProtocolParser:
             f"容器内容未捕获: {len(unopened)} 个容器在本次会话中未打开过，"
             f"导出后内容为空（客户端收不到未打开容器的物品）。"
             f"需要完整内容请靠近并打开一次: {sample}{more}")
+
+    def _on_chunk_biomes(self, payload: bytes) -> None:
+        """Chunk Biomes（1.19.4+）：生物群系的增量更新
+
+        常规区块下发时群系已随 `chunkData` 到达，这个包只在群系被单独改动
+        （`/fillbiome`、数据包重载）时出现。解析不通就静默忽略。
+        """
+        version = self.protocol_version
+        has_data_length = version is None or version <= VERSION_CAVES_NO_FLUID_MAX
+        parsed = parse_chunk_biomes(payload, self.section_count, has_data_length)
+        if not parsed:
+            return
+        for chunk_x, chunk_z, sections in parsed:
+            if not sections:
+                continue
+            self._biome_overrides[(self.dimension_name, chunk_x, chunk_z)] = sections
+        logger.debug(f"Chunk Biomes: 收到 {len(parsed)} 个区块的群系更新")
 
     def _emit_chunk(self, parsed: ParsedChunk) -> None:
         key = (self.dimension_name, parsed.x, parsed.z)
@@ -1805,6 +1916,14 @@ class ProtocolParser:
                     f"区块 ({parsed.x}, {parsed.z}) 合并 {applied} 格方块改动")
         for light in self.pending_light.get(key, []):
             apply_light_update(parsed.sections, light)
+
+        # Chunk Biomes 覆盖：先于结构扫描应用，否则群系变体判定会用旧值
+        biome_override = self._biome_overrides.get(key)
+        if biome_override:
+            changed = apply_biome_override(parsed, biome_override)
+            if changed:
+                logger.debug(
+                    f"区块 ({parsed.x}, {parsed.z}) 应用 {changed} 节群系覆盖")
 
         # 结构扫描：只记「签名方块」的坐标与计数，不做判定也不改区块。
         # 必须在合并方块改动之后扫，否则刚放下的方块认不出来。

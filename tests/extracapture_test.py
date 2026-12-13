@@ -454,6 +454,128 @@ def test_falling_block_state():
           "未知状态 id 不写 BlockState")
 
 
+# ---------------------------------------------------------------- 容器跨会话
+def test_container_sidecar():
+    """containers.json：上个会话的容器内容在重写区块时被合并回去"""
+
+    async def run():
+        with tempfile.TemporaryDirectory(prefix="ctn_side_") as tmp:
+            registry = load_registry(777, tmp, allow_download=False)
+            extractor = ChunkExtractor(tmp)
+            raw = compress_chunk_nbt(build_chunk_nbt(
+                _chest_chunk(registry), registry, data_version=5023))
+            await extractor.update_container_items(
+                "minecraft:overworld", 5, 3, 2, _items())
+            check(await extractor.save_chunk(_Chunk(0, 0, raw),
+                                             "minecraft:overworld"),
+                  "第一次会话：区块落盘")
+            check(extractor.save_container_sidecar(), "containers.json 已写出")
+            check((Path(tmp) / "containers.json").exists(), "文件存在")
+
+            # 新会话：同目录重新构造提取器 -> 补丁恢复
+            second = ChunkExtractor(tmp)
+            check(second.containers_restored == 1,
+                  f"恢复 1 个容器 (got {second.containers_restored})")
+            check(second.containers_captured == 0, "恢复不计入本次捕获")
+            check(second.has_container_patch("minecraft:overworld", 5, 3, 2),
+                  "坐标命中")
+
+            # 服务器重发该区块（内容为空）-> 物品必须还在
+            check(await second.save_chunk(_Chunk(0, 0, raw),
+                                          "minecraft:overworld"),
+                  "第二次会话：区块重写")
+            root = await _read_root(second, 0, 0)
+            entry = _find_be(root, 5, 3, 2) if root else None
+            check(entry is not None and len(entry.get("Items", [])) == 1,
+                  "跨会话重写后物品仍在")
+
+    asyncio.run(run())
+
+
+def test_container_sidecar_corrupt():
+    """containers.json 损坏：忽略并继续，不影响本次会话"""
+    with tempfile.TemporaryDirectory(prefix="ctn_bad_") as tmp:
+        (Path(tmp) / "containers.json").write_text("{not json", encoding="utf-8")
+        extractor = ChunkExtractor(tmp)
+        check(extractor.containers_restored == 0, "损坏文件被忽略")
+        check(extractor._container_patches == {}, "没有恢复出补丁")
+
+
+# ---------------------------------------------------------------- 村民/血量
+def _trade(buy_id="minecraft:emerald", buy_count=3,
+           sell_id="minecraft:iron_chestplate"):
+    return {
+        "buy": {"id": nbt.String(buy_id), "Count": nbt.Byte(buy_count)},
+        "buy_b": None,
+        "sell": {"id": nbt.String(sell_id), "Count": nbt.Byte(1)},
+        "uses": 2, "max_uses": 12, "xp": 5,
+        "price_multiplier": 0.05, "special_price": 0, "demand": 1,
+    }
+
+
+def test_villager_trades():
+    """villager_data -> VillagerData；Trade List -> Offers（按版本分流）"""
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    tracker = EntityTracker()
+    tracker._remember(9, "minecraft:villager", uid, 0.0, 64.0, 0.0, 0, 0)
+    record = tracker._entities[9][1]
+    # 平原(2) / armorer(1) / 等级 3
+    record.extra["villager_data"] = (2, 1, 3)
+    check(tracker.on_trade_list(9, [_trade()]), "交易挂到实体上")
+
+    entry = _entity_nbt(record, 5023)
+    villager = entry.get("VillagerData")
+    check(villager is not None, "写出 VillagerData")
+    if villager:
+        check(str(villager["profession"]) == "minecraft:armorer", "职业映射")
+        check(str(villager["type"]) == "minecraft:plains", "类型映射")
+        check(int(villager["level"]) == 3, "等级")
+    recipes = entry["Offers"]["Recipes"]
+    check(len(recipes) == 1, "1 条交易")
+    first = recipes[0]
+    check(str(first["buy"]["id"]) == "minecraft:emerald", "买入物品")
+    check(int(first["buy"]["count"]) == 3, "1.20.5+ 用 count")
+    check("Count" not in first["buy"], "1.20.5+ 不写 Count")
+    check(int(first["maxUses"]) == 12 and int(first["uses"]) == 2, "次数")
+    check(abs(float(first["priceMultiplier"]) - 0.05) < 1e-6, "价格倍率")
+
+    legacy = _entity_nbt(record, 3700)      # 1.20.4：仍在 Count 时代
+    check(int(legacy["Offers"]["Recipes"][0]["buy"]["Count"]) == 3,
+          "1.20.4 及更早用 Count")
+
+    # 职业越界：既不写 VillagerData 也不写 Offers（写了也打不开界面）
+    broken = EntityRecord("minecraft:villager", uid, 0.0, 64.0, 0.0, 0, 0)
+    broken.extra["villager_data"] = (2, 99, 1)
+    broken.extra["offers"] = [_trade()]
+    broken_entry = _entity_nbt(broken, 5023)
+    check("VillagerData" not in broken_entry, "越界职业不写 VillagerData")
+    check("Offers" not in broken_entry, "越界职业不写 Offers")
+
+    # 流浪商人：没有 VillagerData，但交易要写
+    trader = EntityRecord("minecraft:wandering_trader", uid, 0.0, 64.0, 0.0, 0, 0)
+    trader.extra["offers"] = [_trade()]
+    trader_entry = _entity_nbt(trader, 5023)
+    check("VillagerData" not in trader_entry, "流浪商人无 VillagerData")
+    check("Offers" in trader_entry, "流浪商人写 Offers")
+
+
+def test_health_fallback():
+    """属性包的 max_health 用作血量兜底，真实血量优先"""
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    tracker = EntityTracker()
+    tracker._remember(3, "minecraft:sheep", uid, 0.0, 64.0, 0.0, 0, 0)
+    check(tracker.on_entity_attributes(
+        3, [{"key": "generic.movement_speed", "value": 0.25},
+            {"key": "generic.max_health", "value": 8.0}]), "属性包解析")
+    record = tracker._entities[3][1]
+    check(float(_entity_nbt(record, 5023)["Health"]) == 8.0, "用最大血量兜底")
+    record.extra["health"] = 3.5
+    check(float(_entity_nbt(record, 5023)["Health"]) == 3.5, "真实血量优先")
+    # 没有属性包时保持原样（不写 Health）
+    plain = EntityRecord("minecraft:pig", uid, 0.0, 64.0, 0.0, 0, 0)
+    check("Health" not in _entity_nbt(plain, 5023), "无数据时不写 Health")
+
+
 # ---------------------------------------------------------------- 位置/出生点
 def test_uuid_high_bit():
     """UUID 任一分组最高位为 1 时，NBT IntArray 必须按有符号写入（回归 struct.error）"""
@@ -521,6 +643,10 @@ def main() -> int:
     test_entity_metadata_details()
     test_entity_cross_session_merge()
     test_falling_block_state()
+    test_container_sidecar()
+    test_container_sidecar_corrupt()
+    test_villager_trades()
+    test_health_fallback()
     test_uuid_high_bit()
     test_position_and_spawn()
     test_doctor()

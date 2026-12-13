@@ -21,7 +21,11 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from . import nbt
-from .chunk_format import patch_chunk_root_blocks, patch_chunk_root_light
+from .chunk_format import (
+    patch_chunk_root_biomes,
+    patch_chunk_root_blocks,
+    patch_chunk_root_light,
+)
 from .containers import container_entity_id
 from .logger import setup_logger
 from .structures import merge_structures_into_root
@@ -618,6 +622,100 @@ class ChunkExtractor:
         self._container_order: deque[tuple[Any, int, int, int]] = deque()
         # 已计入 containers_captured 的容器坐标（重放时避免重复计数）
         self._counted_containers: set[tuple[Any, int, int, int]] = set()
+        # 上个会话恢复的容器补丁数量（统计展示用）
+        self.containers_restored: int = 0
+        self._load_container_sidecar()
+
+    # ------------------------------------------------------------ 容器跨会话
+    def _container_sidecar_path(self) -> Path:
+        return Path(self.world_dir) / "containers.json"
+
+    def _load_container_sidecar(self) -> None:
+        """从上个会话的 `containers.json` 恢复容器补丁。
+
+        没有它，第二次会话重发同一区块时写入的是服务端版本——而服务端
+        **从不下发容器内容**，于是箱子会静默变空。
+        """
+        path = self._container_sidecar_path()
+        if not path.exists():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning(f"读取 containers.json 失败（已忽略）: {exc}")
+            return
+        if not isinstance(payload, dict):
+            logger.warning("containers.json 结构非法（已忽略）")
+            return
+        dimensions = payload.get("dimensions")
+        if not isinstance(dimensions, dict):
+            return
+
+        restored = 0
+        for dimension, entries in dimensions.items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    x = int(entry["x"])
+                    y = int(entry["y"])
+                    z = int(entry["z"])
+                    items = _decode_container_items(entry.get("items_b64"))
+                except Exception:
+                    continue
+                if items is None:
+                    continue
+                if len(self._container_order) >= MAX_CONTAINER_PATCHES:
+                    logger.warning(
+                        f"containers.json 条目超过上限 {MAX_CONTAINER_PATCHES}，"
+                        "其余已忽略")
+                    break
+                self._register_container_patch(dimension, x, y, z, items)
+                restored += 1
+        self.containers_restored = restored
+        # 恢复的条目不算「本次捕获」
+        self.containers_captured = 0
+        self._counted_containers.clear()
+        if restored:
+            logger.info(f"容器内容: 从上个会话恢复 {restored} 个容器")
+
+    def save_container_sidecar(self) -> bool:
+        """把容器补丁写成 `<world_dir>/containers.json`（临时文件 + 原子替换）"""
+        if not self._container_patches:
+            return False
+        dimensions: dict[str, list[dict[str, Any]]] = {}
+        for (dimension, _cx, _cz), patches in self._container_patches.items():
+            bucket = dimensions.setdefault(str(dimension), [])
+            for (x, y, z), items in patches.items():
+                encoded = _encode_container_items(items)
+                if encoded is None:
+                    continue
+                bucket.append({"x": x, "y": y, "z": z, "items_b64": encoded})
+        if not dimensions:
+            return False
+
+        payload = {
+            "version": 1,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "dimensions": dimensions,
+        }
+        path = self._container_sidecar_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            logger.info(
+                f"容器内容: {len(dimensions)} 个维度的补丁已写入 containers.json")
+            return True
+        except Exception as exc:
+            logger.error(f"写入 containers.json 失败: {exc}")
+            return False
 
     # ------------------------------------------------------------------ 保存
     async def save_chunk(self, chunk_data, dimension: Any = 0) -> bool:
@@ -759,6 +857,11 @@ class ChunkExtractor:
                     self._container_patches.pop((dim, ox >> 4, oz >> 4), None)
             logger.debug(f"容器补丁超过上限，已丢弃最旧条目 ({ox}, {oy}, {oz})")
 
+    def has_container_patch(self, dimension: Any, x: int, y: int, z: int) -> bool:
+        """该坐标是否已有容器补丁（含上个会话恢复的）"""
+        return (x, y, z) in self._container_patches.get(
+            (dimension, x >> 4, z >> 4), {})
+
     async def _patch_saved_chunk(
         self, dimension: Any, x: int, y: int, z: int, items: list
     ) -> bool:
@@ -834,6 +937,40 @@ class ChunkExtractor:
             if not isinstance(root, dict):
                 return None
             if not patch_chunk_root_blocks(root, changes, registry):
+                return None
+            return zlib.compress(nbt.build_root(root, ""), 6)
+
+        return await self.anvil_writer.read_modify_write(
+            chunk_x, chunk_z, dimension, mutate)
+
+    async def apply_biome_override(
+        self,
+        dimension: Any,
+        chunk_x: int,
+        chunk_z: int,
+        sections: list[list[int]],
+        biome_registry: Any = None,
+        min_section_y: int = 0,
+    ) -> bool:
+        """把生物群系覆盖写进已落盘的区块（原子读改写）。
+
+        `sections` 是每节 64 个 biome id（来自 `Chunk Biomes` 包）。
+        区块尚未落盘时返回 False，由调用方在区块到达时并进内存结构。
+        """
+        if not sections:
+            return True
+        if (dimension, chunk_x, chunk_z) not in self._saved_keys:
+            return False
+
+        def mutate(raw: bytes) -> bytes | None:
+            try:
+                root, _end = nbt.parse_named_tag(raw, 0)
+            except Exception:
+                return None
+            if not isinstance(root, dict):
+                return None
+            if not patch_chunk_root_biomes(
+                    root, sections, biome_registry, min_section_y=min_section_y):
                 return None
             return zlib.compress(nbt.build_root(root, ""), 6)
 
@@ -1179,6 +1316,42 @@ def _merge_entity_root(old_root: dict, compressed_new: bytes) -> bytes | None:
 
     old_root["Entities"] = merged
     return zlib.compress(nbt.build_root(old_root, ""), 6)
+
+
+def _encode_container_items(items: list) -> str | None:
+    """容器物品列表 -> base64(zlib(NBT))
+
+    为什么不用 JSON：物品是 `nbt.Byte/Int/String/List` 子类，`tag` 又是任意
+    NBT，写成 JSON 需要一套往返转换器，而 NBT 本身就是无损的。
+    """
+    if not isinstance(items, list):
+        return None
+    try:
+        root = {"Items": nbt.List(nbt.TAG_COMPOUND, [
+            nbt.compound(item) for item in items if isinstance(item, dict)])}
+        raw = nbt.build_root(root, "")
+        return base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
+    except Exception as exc:
+        logger.debug(f"容器物品序列化失败: {exc}")
+        return None
+
+
+def _decode_container_items(encoded: Any) -> list | None:
+    """base64(zlib(NBT)) -> 容器物品列表；失败返回 None"""
+    if not isinstance(encoded, str) or not encoded:
+        return None
+    try:
+        raw = zlib.decompress(base64.b64decode(encoded.encode("ascii")))
+        root, _end = nbt.parse_named_tag(raw, 0)
+    except Exception as exc:
+        logger.debug(f"容器物品反序列化失败: {exc}")
+        return None
+    if not isinstance(root, dict):
+        return None
+    items = root.get("Items")
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
 
 
 def _merge_items_into_root(root: dict, x: int, y: int, z: int, items: list) -> bool:

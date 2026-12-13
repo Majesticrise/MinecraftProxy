@@ -38,10 +38,15 @@ from core.chunk_format import (
     HEIGHTMAP_ANON_MIN_PROTOCOL,
     HEIGHTMAP_TYPES,
     TRUST_EDGES_MAX_PROTOCOL,
+    ChunkSection,
+    ParsedChunk,
+    apply_biome_override,
     parse_block_entity_data_packet,
     parse_caves_chunk_data_packet,
+    parse_chunk_biomes,
     parse_flattened_chunk_data_packet,
     parse_update_light_packet,
+    patch_chunk_root_biomes,
 )
 from core.datatypes import write_varint
 
@@ -284,6 +289,45 @@ def test_tile_entity_packet():
     check("无 NBT 时 nbt 为 None", r is not None and r["nbt"] is None)
 
 
+def test_chunk_biomes():
+    """Chunk Biomes（1.19.4+）：解析 + 覆盖到内存区块 + 覆盖到磁盘区块"""
+    # 单值调色板：bits=0 + VarInt 值；两节，id 分别 42 / 7
+    blob = b"\x00" + write_varint(42) + b"\x00" + write_varint(7)
+    packed = (3 << 32) | 5          # chunk (3, 5)
+    payload = (write_varint(1) + struct.pack(">q", packed)
+               + write_varint(len(blob)) + blob)
+    parsed = parse_chunk_biomes(payload, 2, has_data_length=False)
+    check("Chunk Biomes 解析成功", parsed is not None)
+    if parsed:
+        cx, cz, sections = parsed[0]
+        check("区块坐标", (cx, cz) == (3, 5))
+        check("两节群系", len(sections) == 2)
+        check("每节 64 个值", all(len(s) == 64 for s in sections))
+        check("值正确", sections[0][0] == 42 and sections[1][0] == 7)
+
+    check("空负载不崩", parse_chunk_biomes(b"", 2) is None)
+    check("截断负载不崩", parse_chunk_biomes(payload[:-3], 2,
+                                            has_data_length=False) is None)
+
+    # 内存覆盖
+    section = ChunkSection(block_count=0, fluid_count=0, block_states=[],
+                           biomes=[1] * 64, biome_palette=[1], biome_bits=0,
+                           biome_single=1)
+    chunk = ParsedChunk(x=3, z=5, heightmaps={}, sections=[section],
+                        min_section_y=0, section_count=1)
+    changed = apply_biome_override(chunk, [[42] * 64])
+    check("内存覆盖改了 1 节", changed == 1)
+    check("内存覆盖生效", chunk.sections[0].biomes[0] == 42)
+
+    # 磁盘覆盖（section 的 Y 从 min_section_y 起算）
+    root = {"sections": [{"Y": nbt.Byte(0), "biomes": nbt.compound({})}]}
+    ok = patch_chunk_root_biomes(root, [[42] * 64], None, min_section_y=0)
+    check("磁盘覆盖返回 True", ok)
+    palette = root["sections"][0]["biomes"].get("palette")
+    check("磁盘调色板是 List", isinstance(palette, list) and len(palette) == 1)
+    check("磁盘调色板是字符串", isinstance(palette[0], str))
+
+
 def main():
     print("=" * 72)
     print("  跨版本区块/NBT 编码边界回归测试")
@@ -293,6 +337,7 @@ def main():
     test_block_entity_encoding()
     test_heightmap_enum()
     test_tile_entity_packet()
+    test_chunk_biomes()
     print("\n" + "=" * 72)
     print(f"  结果: {PASS} 通过, {FAIL} 失败")
     print("=" * 72)
