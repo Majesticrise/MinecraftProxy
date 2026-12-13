@@ -1212,6 +1212,17 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
+**2026-12-13（第二十七轮，2.7.8，25 套件 1646 断言、ruff、mypy 32 文件复验通过）**：
+
+| 类别 | 文件 | 改动 |
+|---|---|---|
+| **背景** | （对齐结论） | 种子破解器侧确认 2.7.7 的颗粒度可用，并提出三条硬要求：①`empty_pool_element` 作为权威合成标记；②`type_trust` 按类型分级；③**`structures.json` 必须始终随 NBT 一起交付**，且 `origin_source` 要准确——因为 `starts` 里没有字段表达「坐标是钟给的还是质心估算的」，NBT-only 路径只能按类型信任，JSON 路径靠 `origin_source` 降级 |
+| **生效值** | `core/structures.py` | `StructureInstance` 新增 `origin_requires_marker` 与只读属性 `origin_trust`：**声明值** `origin_accuracy` 表示「这个类型原则上准不准」，**生效值** `origin_trust` 表示「这一条实例实际能不能用」（`center` 且（不依赖标记方块 或 `origin_source == "center_block"`））。`to_json()` 的 `origin_is_estimate` 改为 `origin_trust != "center"`，并新增 `origin_trust` / `origin_requires_marker`。于是「村庄有钟 = center」「村庄缺钟 = center 声明 + estimate 生效」「废弃传送门 = center」三态分明 |
+| **变体级表** | `core/structures.py` | 新增 `variant_trust_table(protocol_version)`：`starts` 的键是变体 ID，这张表可直接生成 Java allowlist。**必须按协议版本过滤**——`village_legacy`（≤476，estimate）与 `village`（≥477，center）都解析成 `minecraft:village_plains`，不过滤会把现代村庄整体降级。实测 774 下 center 变体恰好 11 个（5 个 village + 6 个 ruined_portal），340 下 `village_plains` 正确降级为 estimate。`origin_trust_table()` 同样加可选 `protocol_version` 过滤（774 下 16 项，不含 `village_legacy`） |
+| **JSON 必达** | `core/protocol.py` | `_finalize_structures()` 重排为「探路 → NBT → 最终报告」：写 NBT 之前先写一份 `status="writing"` 的探路报告，**探路失败就整段跳过 NBT**，从机制上排除「有 NBT 没报告」；最终报告成功后置 `status="complete"`；最终写失败时 ERROR 明确提示「文件里仍是 writing，请勿当 center 使用」。空结构会话不再提前 return，照常写 `status=complete` + 空 `dimensions`，便于区分「没找到」与「没跑」。`contract` 补 `json_required_with_nbt` / `status_semantics` / `origin_trust_precedence` 三条；新增「声明 center 但本次退化为估算」的 WARNING（列前 5 个坐标） |
+| **测试** | `tests/structures_test.py` | 144 → 199：第 14 节补生效值三态；新增第 15 节「变体级信任表与 JSON 必达」——774 下 center 变体恰好 11 个且与手工清单全等、340 下 `village_plains` 降级、变体表不含 dungeon/geode、`type_trust` 协议过滤、废弃传送门不依赖标记方块、**探路失败时 `apply_structure_updates` 调用数为 0**、探路成功但最终写失败时 NBT 仍写入、空结构会话写出 `status=complete` |
+| **文档** | `README.md` / 本文档 | 功能表补坐标分级与 JSON 必达；「已知限制」的结构条目重写为**消费契约**（center/estimate 变体清单、NBT 路径 vs JSON 路径、`status` 语义、`origin_candidates` 用法、**新增 center 类型时的四步同步清单**）；顺带修正「16 类结构」→「14 类结构 + 2 个地物」；断言数 1606 → 1646 |
+
 **2026-12-12（第二十六轮，2.7.7，25 套件 1606 断言、ruff、mypy 32 文件复验通过）**：
 
 | 类别 | 文件 | 改动 |
@@ -1623,7 +1634,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-12 实测更新（25 套件 / 1606 断言 / mypy 32 文件）
+- [x] 测试与静态检查数字已按 2026-12-13 实测更新（25 套件 / 1646 断言 / mypy 32 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

@@ -98,6 +98,9 @@ def make_chunk(
     ]
     by_section: dict[int, list[tuple[int, int, int, int]]] = {}
     for wx, wy, wz, sid in blocks:
+        if (wx >> 4) != chunk_x or (wz >> 4) != chunk_z:
+            raise AssertionError(
+                f"方块 ({wx}, {wz}) 不属于区块 ({chunk_x}, {chunk_z})")
         # 节下标是相对 min_section_y 的，不是 world_y >> 4
         section_index = (wy - MIN_SECTION_Y * 16) >> 4
         by_section.setdefault(section_index, []).append((wx, wy, wz, sid))
@@ -748,6 +751,29 @@ def test_end_to_end() -> None:
         if report.exists():
             payload = json.loads(report.read_text(encoding="utf-8"))
             check("报告里有 dimensions", "dimensions" in payload)
+            check("报告含 type_trust（774 下 16 项，不含 village_legacy）",
+                  isinstance(payload.get("type_trust"), dict)
+                  and len(payload["type_trust"]) == 16,
+                  str(len(payload.get("type_trust") or {})))
+            check("报告含 variant_trust",
+                  isinstance(payload.get("variant_trust"), dict)
+                  and len(payload["variant_trust"]) == 24,
+                  str(len(payload.get("variant_trust") or {})))
+            check("报告 status 为 complete",
+                  payload.get("status") == "complete",
+                  str(payload.get("status")))
+            check("contract 声明 JSON 必达",
+                  payload.get("contract", {}).get("json_required_with_nbt")
+                  is True)
+            contract = payload.get("contract") or {}
+            check("报告含 contract", bool(contract), str(sorted(contract)))
+            check("contract 标出合成标记",
+                  "empty_pool_element"
+                  in str(contract.get("synthesized_marker")),
+                  str(contract.get("synthesized_marker")))
+            check("contract 声明片段粒度",
+                  contract.get("piece_granularity")
+                  == "single_piece_whole_bounds")
             items = payload["dimensions"].get("minecraft:overworld") or []
             check("报告里有一条村庄", len(items) == 1, str(len(items)))
             if items:
@@ -756,6 +782,298 @@ def test_end_to_end() -> None:
                 check("报告的 nbt_mode 为 full", items[0]["nbt_mode"] == "full")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+# ---------------------------------------------------------------------------
+# 14. origin 可信度与候选坐标（对齐 SeedCrackerJava）
+# ---------------------------------------------------------------------------
+def _village_no_bell(chunk_x: int, chunk_z: int) -> ParsedChunk:
+    """没有钟、只有两个工作站点方块的村庄"""
+    base_x = chunk_x * 16
+    base_z = chunk_z * 16
+    return make_chunk(chunk_x, chunk_z, [
+        (base_x + 4, 65, base_z + 4, state("minecraft:composter", {"level": "0"})),
+        (base_x + 12, 65, base_z + 4, state("minecraft:smoker",
+                                           {"facing": "north", "lit": "false"})),
+    ])
+
+
+def test_origin_trust() -> None:
+    print("\n[14] origin 可信度与候选坐标")
+
+    table = S.origin_trust_table()
+    check("type_trust 覆盖 17 个类型", len(table) == 17, str(len(table)))
+    center = sorted(k for k, v in table.items() if v == "center")
+    check("只有 village / ruined_portal 是 center",
+          center == ["ruined_portal", "village"], str(center))
+    check("其余类型都是 estimate",
+          all(v in ("center", "estimate") for v in table.values()))
+
+    village = next(s for s in S.SIGNATURES if s.key == "village")
+    portal = next(s for s in S.SIGNATURES if s.key == "ruined_portal")
+    check("村庄用钟当中心标记方块",
+          village.center_block == "minecraft:bell")
+    check("废弃传送门没有中心标记方块", portal.center_block is None)
+    check("村庄标 center", village.origin_accuracy == "center")
+    check("试炼密室标 estimate",
+          next(s for s in S.SIGNATURES
+               if s.key == "trial_chambers").origin_accuracy == "estimate")
+
+    # 钟优先：钟在区块 0，堆肥桶在区块 2，质心落在区块 1
+    collector = S.StructureCollector(protocol_version=774)
+    bell_chunk = make_chunk(0, 0, [
+        (4, 65, 4, state("minecraft:bell", {"attachment": "floor",
+                                            "facing": "north",
+                                            "powered": "false"})),
+    ])
+    composter_chunk = make_chunk(2, 0, [
+        (36, 65, 4, state("minecraft:composter", {"level": "0"})),
+    ])
+    collector.add_chunk("minecraft:overworld", 0, 0,
+                        S.scan_chunk(bell_chunk, REGISTRY),
+                        biome="minecraft:plains")
+    collector.add_chunk("minecraft:overworld", 2, 0,
+                        S.scan_chunk(composter_chunk, REGISTRY),
+                        biome="minecraft:plains")
+    instances, _ = collector.finalize()
+    check("跨区块的村庄只出一个实例", len(instances) == 1,
+          str([i.chunk_list for i in instances]))
+    if instances:
+        inst = instances[0]
+        check("origin 取钟所在区块（不是质心区块）",
+              inst.origin_chunk == (0, 0), str(inst.origin_chunk))
+        check("origin_source 标为 center_block",
+              inst.origin_source == "center_block")
+        check("候选 centroid 与 origin 不同，证明确实走了钟规则",
+              inst.origin_candidates["centroid"] == [1, 0],
+              str(inst.origin_candidates))
+        check("候选里带 center_block",
+              inst.origin_candidates.get("center_block") == [0, 0])
+        check("候选含三种通用规则",
+              {"centroid", "bbox_center", "bbox_min_corner"}
+              <= set(inst.origin_candidates))
+        check("village 的 origin_is_estimate 为 False",
+              inst.to_json()["origin_is_estimate"] is False)
+        check("village 有钟时 origin_trust 为 center",
+              inst.origin_trust == "center", inst.origin_trust)
+        check("village 声明依赖标记方块", inst.origin_requires_marker is True)
+
+    # 多个钟：取离质心最近的那个
+    collector = S.StructureCollector(protocol_version=774)
+    bell_lo = make_chunk(0, 0, [
+        (4, 65, 4, state("minecraft:bell", {"attachment": "floor",
+                                            "facing": "north",
+                                            "powered": "false"})),
+    ])
+    bell_hi = make_chunk(2, 0, [
+        (36, 65, 4, state("minecraft:bell", {"attachment": "floor",
+                                             "facing": "north",
+                                             "powered": "false"})),
+    ])
+    mid = make_chunk(1, 0, [
+        (30, 65, 4, state("minecraft:composter", {"level": "0"})),
+    ])
+    collector.add_chunk("minecraft:overworld", 0, 0,
+                        S.scan_chunk(bell_lo, REGISTRY))
+    collector.add_chunk("minecraft:overworld", 2, 0,
+                        S.scan_chunk(bell_hi, REGISTRY))
+    collector.add_chunk("minecraft:overworld", 1, 0,
+                        S.scan_chunk(mid, REGISTRY))
+    instances, _ = collector.finalize()
+    if instances:
+        check("多个钟时取离质心最近的那个",
+              instances[0].origin_chunk == (2, 0),
+              str(instances[0].origin_chunk))
+
+    # 没有钟 -> 回落质心
+    collector = S.StructureCollector(protocol_version=774)
+    collector.add_chunk("minecraft:overworld", 1, 1,
+                        S.scan_chunk(_village_no_bell(1, 1), REGISTRY))
+    instances, _ = collector.finalize()
+    check("无钟的村庄仍能判定", len(instances) == 1)
+    if instances:
+        inst = instances[0]
+        check("无钟时回落质心", inst.origin_source == "anchor_centroid")
+        check("无钟时 origin_accuracy 仍声明为 center",
+              inst.origin_accuracy == "center")
+        check("无钟时 origin_trust 降级为 estimate",
+              inst.origin_trust == "estimate", inst.origin_trust)
+        check("无钟时 origin_is_estimate 为 True",
+              inst.to_json()["origin_is_estimate"] is True)
+        check("无钟时候选 centroid 就是 origin",
+              inst.origin_candidates["centroid"] == list(inst.origin_chunk))
+
+    # jigsaw 类：标 estimate
+    collector = S.StructureCollector(protocol_version=774)
+    trial = make_chunk(0, 0, [
+        (4, -20, 4, state("minecraft:trial_spawner",
+                          {"ominous": "false", "trial_spawner_state": "inactive"})),
+        (6, -20, 4, state("minecraft:vault",
+                          {"facing": "north", "ominous": "false",
+                           "vault_state": "inactive"})),
+        *[(4 + i, -20, 8, state("minecraft:chiseled_tuff")) for i in range(4)],
+        *[(8 + i, -20, 8, state("minecraft:polished_tuff")) for i in range(4)],
+        *[(8 + i, -20, 10, state("minecraft:tuff_bricks")) for i in range(4)],
+    ])
+    collector.add_chunk("minecraft:overworld", 0, 0,
+                        S.scan_chunk(trial, REGISTRY))
+    instances, _ = collector.finalize()
+    check("试炼密室能判定", len(instances) == 1,
+          str([i.key for i in instances]))
+    if instances:
+        inst = instances[0]
+        check("试炼密室 origin_accuracy 为 estimate",
+              inst.origin_accuracy == "estimate")
+        check("试炼密室 origin_is_estimate 为 True",
+              inst.to_json()["origin_is_estimate"] is True)
+        check("试炼密室走质心", inst.origin_source == "anchor_centroid")
+
+
+
+# ---------------------------------------------------------------------------
+# 15. 变体级信任表与 JSON 必达
+# ---------------------------------------------------------------------------
+EXPECTED_CENTER_VARIANTS = {
+    "minecraft:village_plains",
+    "minecraft:village_desert",
+    "minecraft:village_savanna",
+    "minecraft:village_snowy",
+    "minecraft:village_taiga",
+    "minecraft:ruined_portal",
+    "minecraft:ruined_portal_desert",
+    "minecraft:ruined_portal_jungle",
+    "minecraft:ruined_portal_mountain",
+    "minecraft:ruined_portal_ocean",
+    "minecraft:ruined_portal_swamp",
+}
+
+
+class _StubExtractor:
+    """只记录调用的假提取器，用于验证「探路失败就不写 NBT」"""
+
+    def __init__(self, report_results: list[bool]):
+        self.report_results = list(report_results)
+        self.reports: list[dict] = []
+        self.nbt_writes: list[tuple] = []
+
+    def write_structure_report(self, payload: dict) -> bool:
+        self.reports.append(payload)
+        if self.report_results:
+            return self.report_results.pop(0)
+        return True
+
+    async def apply_structure_updates(self, dimension, chunk_x, chunk_z,
+                                      starts, references) -> bool:
+        self.nbt_writes.append((dimension, chunk_x, chunk_z, bool(starts)))
+        return True
+
+
+def test_variant_trust_and_json() -> None:
+    print("\n[15] 变体级信任表与 JSON 必达")
+
+    table774 = S.variant_trust_table(774)
+    center774 = {k for k, v in table774.items() if v == "center"}
+    check("774 下 center 变体恰好 11 个",
+          len(center774) == 11, str(sorted(center774)))
+    check("center 变体清单与手工列出的完全一致",
+          center774 == EXPECTED_CENTER_VARIANTS,
+          str(sorted(center774 ^ EXPECTED_CENTER_VARIANTS)))
+    check("变体表不含 dungeon / geode",
+          not [k for k in table774 if "dungeon" in k or "geode" in k])
+
+    # 旧协议：village_legacy 生效，village_plains 必须降级（撞车消解）
+    table340 = S.variant_trust_table(340)
+    check("340 下 village_plains 降级为 estimate",
+          table340.get("minecraft:village_plains") == "estimate",
+          str(table340.get("minecraft:village_plains")))
+    check("340 下没有村庄变体是 center",
+          not [k for k, v in table340.items()
+               if v == "center" and k.startswith("minecraft:village_")],
+          str(sorted(table340)))
+    check("340 的 type_trust 含 village_legacy",
+          "village_legacy" in S.origin_trust_table(340))
+    check("774 的 type_trust 不含 village_legacy",
+          "village_legacy" not in S.origin_trust_table(774))
+    check("不传版本时 type_trust 含全部 17 项",
+          len(S.origin_trust_table()) == 17)
+
+    # ruined_portal 不依赖标记方块：只要类型受信就是 center
+    collector = S.StructureCollector(protocol_version=774)
+    portal = make_chunk(5, 5, [
+        (84, 40, 84, state("minecraft:crying_obsidian")),
+        *[(85 + i, 40, 84, state("minecraft:obsidian")) for i in range(4)],
+    ])
+    collector.add_chunk("minecraft:overworld", 5, 5,
+                        S.scan_chunk(portal, REGISTRY))
+    instances, _ = collector.finalize()
+    check("废弃传送门能判定", len(instances) == 1,
+          str([i.key for i in instances]))
+    if instances:
+        inst = instances[0]
+        check("废弃传送门不依赖标记方块",
+              inst.origin_requires_marker is False)
+        check("废弃传送门 origin_trust 为 center",
+              inst.origin_trust == "center", inst.origin_trust)
+
+    # 探路失败 -> 一个 NBT 都不写
+    async def run_probe_fail() -> _StubExtractor:
+        stub = _StubExtractor([False])
+        parser = ProtocolParser(structures=True)
+        parser.registry = REGISTRY
+        parser.protocol_version = 774
+        parser.dimension_name = "minecraft:overworld"
+        parser._emit_chunk(village_chunk(3, -2))
+        await parser._finalize_structures(stub)
+        return stub
+
+    stub = asyncio.run(run_probe_fail())
+    check("探路失败时只写了一次报告（占位）", len(stub.reports) == 1,
+          str(len(stub.reports)))
+    check("探路报告 status 为 writing",
+          stub.reports[0].get("status") == "writing")
+    check("探路失败时完全不写 NBT", stub.nbt_writes == [],
+          str(stub.nbt_writes))
+
+    # 探路成功、最终写失败 -> NBT 仍写入，不抛异常
+    async def run_final_fail() -> _StubExtractor:
+        stub = _StubExtractor([True, False])
+        parser = ProtocolParser(structures=True)
+        parser.registry = REGISTRY
+        parser.protocol_version = 774
+        parser.dimension_name = "minecraft:overworld"
+        parser._emit_chunk(village_chunk(3, -2))
+        await parser._finalize_structures(stub)
+        return stub
+
+    stub = asyncio.run(run_final_fail())
+    check("探路 + 最终各写一次报告", len(stub.reports) == 2,
+          str(len(stub.reports)))
+    check("最终写失败时 NBT 仍然写入", len(stub.nbt_writes) > 0,
+          str(stub.nbt_writes))
+
+    # 空结构会话也要写 JSON
+    async def run_empty() -> _StubExtractor:
+        stub = _StubExtractor([])
+        parser = ProtocolParser(structures=True)
+        parser.registry = REGISTRY
+        parser.protocol_version = 774
+        parser.dimension_name = "minecraft:overworld"
+        parser.structure_collector = S.StructureCollector(protocol_version=774)
+        await parser._finalize_structures(stub)
+        return stub
+
+    stub = asyncio.run(run_empty())
+    check("空结构会话也写报告", len(stub.reports) == 1, str(len(stub.reports)))
+    if stub.reports:
+        payload = stub.reports[-1]
+        check("空结构报告的 status 为 complete",
+              payload.get("status") == "complete", str(payload.get("status")))
+        check("空结构报告的 dimensions 为空",
+              payload.get("dimensions") == {}, str(payload.get("dimensions")))
+        check("空结构报告仍带 variant_trust",
+              len(payload.get("variant_trust") or {}) == 24)
+    check("空结构会话不写 NBT", stub.nbt_writes == [])
 
 
 def main() -> int:
@@ -775,6 +1093,8 @@ def main() -> int:
     test_roundtrip()
     test_protocol_wiring()
     test_end_to_end()
+    test_origin_trust()
+    test_variant_trust_and_json()
 
     print("\n" + "=" * 72)
     if FAIL:

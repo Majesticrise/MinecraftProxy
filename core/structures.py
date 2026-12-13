@@ -118,6 +118,13 @@ class StructureSignature:
     block_variants: tuple[tuple[str, str], ...] = ()
     min_protocol_version: int | None = None
     max_protocol_version: int | None = None
+    # 写进 ChunkX/ChunkZ 的坐标可信度（消费方按这个决定能不能拿去做种子破解）：
+    #   "center"   = 结构有「中心标记方块」，标记点所在区块就是原版 start 区块
+    #   "estimate" = 原版 start 是某个入口/角点片段，客户端拿不到，只能是估算
+    # 只有拿到实测依据的类型才给 "center"，其余一律 "estimate"。
+    origin_accuracy: str = "estimate"
+    # 中心标记方块：命中时用它的区块当 origin（比锚点质心更稳）
+    center_block: str | None = None
 
     @property
     def writable(self) -> bool:
@@ -169,6 +176,10 @@ SIGNATURES: tuple[StructureSignature, ...] = (
             ("minecraft:spruce_planks", "minecraft:village_taiga"),
         ),
         min_protocol_version=PROTOCOL_1_14,
+        # 原版村庄的 start 片段是 town_centers 模板（井 + 钟），
+        # 所以钟所在的区块就是 ChunkX/ChunkZ（金样本 2/2 命中）
+        origin_accuracy="center",
+        center_block="minecraft:bell",
     ),
     # 1.8 ~ 1.13 的村庄没有钟和工作站点方块，只能用农田/书架/门判定
     StructureSignature(
@@ -373,6 +384,9 @@ SIGNATURES: tuple[StructureSignature, ...] = (
             ("minecraft:deep_frozen_ocean", "minecraft:ruined_portal_ocean"),
         ),
         min_protocol_version=PROTOCOL_1_16,
+        # 废弃传送门是单片段小结构，锚点（黑曜石/哭泣黑曜石）质心即片段中心，
+        # 金样本 6/6 命中
+        origin_accuracy="center",
     ),
     # 紫水晶洞是 feature（geode），同样不能写 NBT
     StructureSignature(
@@ -440,6 +454,52 @@ def _collect_blocks(attr: str) -> frozenset[str]:
 REQUIRED_BLOCKS = _collect_blocks("required")
 OPTIONAL_BLOCKS = _collect_blocks("optional")
 CONCERN_BLOCKS = REQUIRED_BLOCKS | OPTIONAL_BLOCKS | frozenset(_NEGATIVE_BLOCKS)
+
+
+def origin_trust_table(protocol_version: int | None = None) -> dict[str, str]:
+    """`{结构类型: 坐标可信度}`，供消费方按类型决定要不要用 `ChunkX/ChunkZ`
+
+    只有拿到实测依据的类型才给 `"center"`（原版 start 区块 = 我们写的区块）；
+    其余一律 `"estimate"`，消费方应默认排除。
+    """
+    return {
+        signature.key: signature.origin_accuracy
+        for signature in SIGNATURES
+        if _signature_allowed(signature, protocol_version)
+    }
+
+
+def variant_trust_table(protocol_version: int | None = None) -> dict[str, str]:
+    """`{starts 的变体 ID: 坐标可信度}`
+
+    这是 **NBT 路径**真正需要的表：`starts.<id>` 的键就是变体 ID，
+    Java 侧的 allowlist 可以直接由它生成。
+
+    为什么要按协议版本过滤：`village_legacy`（≤1.12，只能靠农田/门判定，
+    坐标是估算）和 `village`（≥1.14，有钟）都解析成
+    `minecraft:village_plains`。不过滤就会把现代村庄一起降级成 estimate；
+    过滤后两个签名永不同时出现，冲突自然消解。
+
+    同一变体被多个签名声明时取最保守（任一 estimate 则 estimate），
+    留作防御：将来若真出现版本重叠，宁可少用也不误用。
+    """
+    table: dict[str, str] = {}
+    for signature in SIGNATURES:
+        if signature.structure_id is None:
+            continue
+        if not _signature_allowed(signature, protocol_version):
+            continue
+        variants = {signature.structure_id}
+        variants.update(variant for _name, variant in signature.biome_variants)
+        variants.update(variant for _name, variant in signature.block_variants)
+        for variant in variants:
+            if table.get(variant) == "estimate":
+                continue
+            if signature.origin_accuracy == "estimate":
+                table[variant] = "estimate"
+            else:
+                table.setdefault(variant, signature.origin_accuracy)
+    return table
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +623,27 @@ class StructureInstance:
     chunk_list: list[tuple[int, int]] = field(default_factory=list)
     wrote_nbt: bool = False
     nbt_mode: str = "full"
+    # 坐标可信度（"center" / "estimate"）与它怎么来的（"center_block" / "anchor_centroid"）
+    origin_accuracy: str = "estimate"
+    origin_source: str = "anchor_centroid"
+    # 该类型的 center 是否依赖中心标记方块（village 依赖钟，ruined_portal 不依赖）
+    origin_requires_marker: bool = False
+    # 候选 origin（区块坐标），供消费方在金样本上比对该用哪条规则
+    origin_candidates: dict[str, list[int]] = field(default_factory=dict)
+
+    @property
+    def origin_trust(self) -> str:
+        """**生效**可信度：类型声明 + 本次是否真的拿到了标记方块
+
+        `origin_accuracy` 是「这个类型原则上准不准」；
+        `origin_trust` 是「这一条实例实际能不能用」。两者分开，
+        消费方才能看出「村庄按理说是 center，但这次没钟、回落成质心了」。
+        """
+        if self.origin_accuracy != "center":
+            return "estimate"
+        if self.origin_requires_marker and self.origin_source != "center_block":
+            return "estimate"
+        return "center"
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -573,7 +654,15 @@ class StructureInstance:
             "chunks": self.chunks,
             "bounds": [list(self.bounds[:3]), list(self.bounds[3:])],
             "origin_chunk": list(self.origin_chunk),
-            "origin_is_estimate": True,
+            "origin_accuracy": self.origin_accuracy,
+            "origin_trust": self.origin_trust,
+            "origin_source": self.origin_source,
+            "origin_requires_marker": self.origin_requires_marker,
+            "origin_is_estimate": self.origin_trust != "center",
+            "origin_candidates": {
+                name: list(value)
+                for name, value in self.origin_candidates.items()
+            },
             "wrote_nbt": self.wrote_nbt,
             "nbt_mode": self.nbt_mode,
             "anchor_counts": dict(self.anchor_counts),
@@ -645,6 +734,44 @@ def resolve_variant(
         if counts.get(block, 0) > 0:
             return variant, "block"
     return signature.structure_id, "default"
+
+
+def _pick_origin(
+    signature: StructureSignature,
+    anchors: list[tuple[str, int, int, int]],
+    bounds: tuple[int, int, int, int, int, int],
+    centroid_x: int,
+    centroid_z: int,
+) -> tuple[tuple[int, int], str, dict[str, list[int]]]:
+    """决定写进 `ChunkX/ChunkZ` 的区块，返回 (区块, 来源, 候选表)
+
+    * 有「中心标记方块」（如村庄的钟）时优先用它：钟就立在城镇中心的井上，
+      原版 start 片段也落在那个区块。只探到半个村庄时，全锚点质心会被远处的
+      房子拽偏，而钟不会。
+    * 其余情况用锚点质心。
+    * 候选表把几种可选规则都算出来，交给消费方在金样本上比对。
+    """
+    min_x, _min_y, min_z, max_x, _max_y, max_z = bounds
+    candidates: dict[str, list[int]] = {
+        "centroid": [centroid_x >> 4, centroid_z >> 4],
+        "bbox_center": [((min_x + max_x) // 2) >> 4,
+                        ((min_z + max_z) // 2) >> 4],
+        "bbox_min_corner": [min_x >> 4, min_z >> 4],
+    }
+
+    marker = signature.center_block
+    if marker:
+        marked = [(x, z) for name, x, _y, z in anchors if name == marker]
+        if marked:
+            # 玩家可能额外放钟：取离质心最近的那个
+            best_x, best_z = min(
+                marked,
+                key=lambda p: (p[0] - centroid_x) ** 2 + (p[1] - centroid_z) ** 2)
+            chunk = (best_x >> 4, best_z >> 4)
+            candidates["center_block"] = list(chunk)
+            return chunk, "center_block", candidates
+
+    return (centroid_x >> 4, centroid_z >> 4), "anchor_centroid", candidates
 
 
 class StructureCollector:
@@ -726,7 +853,7 @@ class StructureCollector:
         cluster: set[tuple[int, int]],
     ) -> tuple[StructureInstance | None, dict[str, Any]] | None:
         counts: dict[str, int] = {}
-        points: list[tuple[int, int, int]] = []
+        anchors: list[tuple[str, int, int, int]] = []
         biomes: dict[str, int] = {}
 
         for cx, cz in cluster:
@@ -737,12 +864,13 @@ class StructureCollector:
                 counts[name] = counts.get(name, 0) + value
             for name, x, y, z in record.scan.anchors:
                 if name in signature.required:
-                    points.append((x, y, z))
+                    anchors.append((name, x, y, z))
             if record.biome:
                 biomes[record.biome] = biomes.get(record.biome, 0) + 1
 
-        if not points:
+        if not anchors:
             return None
+        points = [(x, y, z) for _name, x, y, z in anchors]
 
         matched = [
             name for name, minimum in signature.required.items()
@@ -807,6 +935,10 @@ class StructureCollector:
             "negative": sorted(negative),
         }
 
+        bounds = (min_x, min_y, min_z, max_x, max_y, max_z)
+        origin_chunk, origin_source, origin_candidates = _pick_origin(
+            signature, anchors, bounds, centroid_x, centroid_z)
+
         instance = StructureInstance(
             dimension=dimension,
             key=signature.key,
@@ -814,11 +946,15 @@ class StructureCollector:
             structure_id=variant,
             confidence=confidence,
             chunks=len(cluster),
-            bounds=(min_x, min_y, min_z, max_x, max_y, max_z),
-            origin_chunk=(centroid_x >> 4, centroid_z >> 4),
+            bounds=bounds,
+            origin_chunk=origin_chunk,
             anchor_counts=anchor_counts,
             evidence=evidence,
             chunk_list=sorted(cluster),
+            origin_accuracy=signature.origin_accuracy,
+            origin_source=origin_source,
+            origin_requires_marker=signature.center_block is not None,
+            origin_candidates=origin_candidates,
         )
         return instance, {}
 

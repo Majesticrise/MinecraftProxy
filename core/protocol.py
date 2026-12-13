@@ -61,7 +61,14 @@ from .packet_ids import (
     PROTOCOL_VERSION_NAMES,
     PacketIdResolver,
 )
-from .structures import StructureCollector, scan_chunk, summarize, write_plan
+from .structures import (
+    StructureCollector,
+    origin_trust_table,
+    scan_chunk,
+    summarize,
+    variant_trust_table,
+    write_plan,
+)
 
 logger = setup_logger(__name__)
 
@@ -1513,6 +1520,11 @@ class ProtocolParser:
         服务器从不下发结构数据，所以这里靠「方块签名 + 聚类」推断，
         再把结果写回存档的 `structures.starts` / `structures.References`。
         识别不到就什么都不写（不伪造）。
+
+        交付契约：**有 NBT 就必须有 structures.json**。因为 `starts` 里没有字段
+        表达「origin 是钟给的还是质心估算的」，消费方只能靠 JSON 的
+        `origin_trust` / `origin_source` 做降级判断。所以写 NBT 之前先写一份
+        `status="writing"` 的探路 JSON；探路失败就整段跳过 NBT。
         """
         collector = self.structure_collector
         if collector is None:
@@ -1522,15 +1534,69 @@ class ProtocolParser:
         except Exception as exc:
             logger.error(f"结构聚类失败: {exc}")
             return
-        if not instances:
-            logger.info("结构识别: 未发现可确认的结构")
+
+        if extractor is None:
+            logger.info(summarize(instances))
             return
 
-        # 1) 回填 NBT
+        version = self.protocol_version
+        base_payload: dict[str, Any] = {
+            "version": __version__,
+            "generated_at": datetime.now().astimezone().isoformat(
+                timespec="seconds"),
+            "note": "结构由客户端侧方块签名聚类推断，服务器从不下发结构数据；"
+                    "origin_trust=estimate 的 ChunkX/ChunkZ 只是估算",
+            "nbt_mode": self.structures_nbt,
+            # 按类型给坐标可信度，消费方可离线套用（不需要读这个文件）
+            "type_trust": origin_trust_table(version),
+            # NBT 路径真正要用的表：starts 的键就是变体 ID
+            "variant_trust": variant_trust_table(version),
+            # 写给消费方的固定约定
+            "contract": {
+                "synthesized_marker":
+                    "starts.<id>.Children[].pool_element.element_type"
+                    " == minecraft:empty_pool_element",
+                "piece_granularity": "single_piece_whole_bounds",
+                "piece_note":
+                    "Children 恒为 1 个合成片段，BB = 整个结构包围盒，"
+                    "PosX/PosY/PosZ = BB 最小角；不能当原版逐片段布局用",
+                "references_semantics": "chunk_count",
+                "references_note":
+                    "写的是簇内区块数；真实 vanilla 存档里该字段常为 0，"
+                    "别拿它做一致性校验",
+                "chunk_xy_packing": "(z << 32) | x, signed 64-bit",
+                "origin_candidates":
+                    "centroid / bbox_center / bbox_min_corner"
+                    "（有中心标记方块时另有 center_block）",
+                "json_required_with_nbt": True,
+                "status_semantics":
+                    "writing = 探路占位（NBT 还没写或最终报告没写成），"
+                    "complete = 报告已完整；见 writing 请勿当作 center 使用",
+                "origin_trust_precedence":
+                    "origin_trust 是生效值；NBT-only 路径只能按 variant_trust，"
+                    "JSON 路径应读 origin_trust（等价于 origin_accuracy + "
+                    "origin_source 自行推导）",
+            },
+        }
+
+        # 1) 探路：先确认报告写得出去，再动 NBT
+        # 没有实例时不会写 NBT，也就不需要探路
+        nbt_enabled = self.structures_nbt != "off"
+        if nbt_enabled and instances:
+            probe = dict(base_payload, status="writing", dimensions={},
+                         unclassified=[])
+            if not extractor.write_structure_report(probe):
+                logger.error(
+                    "structures.json 无法写入，跳过 NBT 回填"
+                    "（避免出现「只有 NBT 没有报告」的存档）")
+                logger.info(summarize(instances))
+                return
+
+        # 2) 回填 NBT
         written_origins: set[tuple[str, int, int]] = set()
         nbt_chunks = 0
         plan: dict[tuple[str, int, int], tuple[dict, dict]] = {}
-        if self.structures_nbt != "off" and extractor is not None:
+        if nbt_enabled:
             try:
                 plan = write_plan(
                     instances,
@@ -1554,29 +1620,41 @@ class ProtocolParser:
                  instance.origin_chunk[1]) in written_origins)
             instance.nbt_mode = self.structures_nbt
 
-        # 2) 结构化报告
-        if extractor is not None:
-            dimensions: dict[str, list[dict[str, Any]]] = {}
-            for instance in instances:
-                dimensions.setdefault(instance.dimension, []).append(
-                    instance.to_json())
-            payload: dict[str, Any] = {
-                "version": __version__,
-                "generated_at": datetime.now().astimezone().isoformat(
-                    timespec="seconds"),
-                "note": "结构由客户端侧方块签名聚类推断，服务器从不下发结构数据",
-                "nbt_mode": self.structures_nbt,
-                "dimensions": dimensions,
-                "unclassified": unclassified,
-            }
-            try:
-                extractor.write_structure_report(payload)
-            except Exception as exc:
-                logger.error(f"结构报告写盘失败: {exc}")
+        # 3) 最终报告（wrote_nbt 已经确定）
+        dimensions: dict[str, list[dict[str, Any]]] = {}
+        for instance in instances:
+            dimensions.setdefault(instance.dimension, []).append(
+                instance.to_json())
+        payload = dict(base_payload, status="complete",
+                       dimensions=dimensions, unclassified=unclassified)
+        if not extractor.write_structure_report(payload) and nbt_enabled:
+            logger.error(
+                "structures.json 最终写入失败，文件里仍是 status=writing；"
+                "NBT 已回填，但消费方不应把它当作 center 使用")
 
-        # 3) 日志
+        # 4) 日志
         logger.info(summarize(instances))
-        if self.structures_nbt != "off" and plan:
+        trusted = sum(1 for item in instances if item.origin_trust == "center")
+        if instances:
+            logger.info(
+                f"结构坐标: 可精确使用 {trusted} 个 / 仅估算 "
+                f"{len(instances) - trusted} 个")
+        fell_back = [
+            item for item in instances
+            if item.origin_accuracy == "center"
+            and item.origin_trust == "estimate"
+        ]
+        if fell_back:
+            sample = "、".join(
+                f"{item.key}@({item.origin_chunk[0]},{item.origin_chunk[1]})"
+                for item in fell_back[:5])
+            logger.warning(
+                f"{len(fell_back)} 个结构声明为 center 但本次退化为估算"
+                f"（缺中心标记方块）：{sample}"
+                + ("…" if len(fell_back) > 5 else "")
+                + "；只读 NBT 的消费方会把它们当 center，请以 "
+                  "structures.json 的 origin_trust 为准")
+        if nbt_enabled and plan:
             logger.info(
                 f"结构 NBT: 已回填 {nbt_chunks}/{len(plan)} 个区块"
                 f"（starts 模式={self.structures_nbt}）")
