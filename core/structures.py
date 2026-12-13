@@ -55,6 +55,9 @@ MAX_ANCHORS_PER_CHUNK = 256
 MAX_TRACKED_CHUNKS = 200_000
 # unclassified 列表上限（否则每个箱子/火把都会进来）
 MAX_UNCLASSIFIED = 512
+# 跨会话判定「同一个结构」时允许的 origin 偏差（切比雪夫，区块）
+# 村庄聚类半径 3、试炼密室 4；同类型结构在 4 区块内重复生成的概率可忽略
+MERGE_RADIUS_CHUNKS = 4
 
 # 协议版本阈值（PrismarineJS protocolVersions.json）
 PROTOCOL_1_14 = 477
@@ -1115,3 +1118,170 @@ def summarize(instances: list[StructureInstance]) -> str:
         counts[instance.name_zh] = counts.get(instance.name_zh, 0) + 1
     parts = [f"{name}×{count}" for name, count in sorted(counts.items())]
     return "结构识别: " + "、".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 跨会话累积
+# ---------------------------------------------------------------------------
+@dataclass
+class MergeOutcome:
+    """本次会话与历史报告的合并结果"""
+
+    # 这些下标的实例不写 NBT（历史报告里已有同一结构，且那份更好或等价）
+    suppress: set[int] = field(default_factory=set)
+    # 原样保留的历史条目（每条都带 "dimension"，序列化时由调用方摘掉）
+    carried: list[dict[str, Any]] = field(default_factory=list)
+    # 本次要写进报告、并且要写 NBT 的实例下标
+    emitted: list[int] = field(default_factory=list)
+    stats: dict[str, int] = field(default_factory=dict)
+
+
+def _previous_entries(previous_report: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """把历史报告的 dimensions 摊平成条目列表"""
+    if not isinstance(previous_report, dict):
+        return []
+    dimensions = previous_report.get("dimensions")
+    if not isinstance(dimensions, dict):
+        return []
+    entries: list[dict[str, Any]] = []
+    for dimension, items in dimensions.items():
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            entry = dict(item)
+            entry.setdefault("dimension", dimension)
+            entries.append(entry)
+    return entries
+
+
+def _entry_origin(entry: dict[str, Any]) -> tuple[int, int] | None:
+    origin = entry.get("origin_chunk")
+    if (isinstance(origin, list) and len(origin) == 2
+            and all(isinstance(v, int) for v in origin)):
+        return origin[0], origin[1]
+    return None
+
+
+def _entry_trust(entry: dict[str, Any]) -> str:
+    trust = entry.get("origin_trust")
+    if trust in ("center", "estimate"):
+        return str(trust)
+    # 兼容 2.7.7 及更早的报告（只有 origin_accuracy / origin_is_estimate）
+    if entry.get("origin_is_estimate") is False:
+        return "center"
+    return "estimate"
+
+
+def merge_with_previous(
+    instances: list[StructureInstance],
+    previous_report: dict[str, Any] | None,
+    session_index: int = 1,
+) -> MergeOutcome:
+    """把本次识别结果与历史报告合并（历史是并集，不覆盖）
+
+    为什么必须累积：`world_dir` 会被多次会话写入（断线重连、继续探索），
+    `.mca` 是累积的，报告也必须累积，否则后一次会话会把前一次找到的结构
+    从报告里抹掉 —— 消费方以报告为权威路径，就会静默丢掉真实结构。
+
+    取舍规则（先按 dimension + type + variant 过滤，再比 origin）：
+
+    * origin 完全相同           -> 保留历史那份，本次不写 NBT（幂等）
+    * 历史 center + 本次 estimate 且距离 <= MERGE_RADIUS_CHUNKS
+                                -> 保留历史那份（村庄缺钟时质心会漂移，
+                                   这是唯一会产生「互斥观测」的危险组合），
+                                   本次不写 NBT
+    * 历史 estimate + 本次 center -> 用本次（更准），历史条目丢弃（记 upgraded）
+    * 其余（同类型但 origin 不同）-> 两条都保留（判不出是不是同一个）
+    """
+    previous = _previous_entries(previous_report)
+    outcome = MergeOutcome()
+    used: set[int] = set()
+
+    for index, instance in enumerate(instances):
+        origin = instance.origin_chunk
+        trust = instance.origin_trust
+        best: int | None = None
+        for pos, entry in enumerate(previous):
+            if pos in used:
+                continue
+            if entry.get("dimension") != instance.dimension:
+                continue
+            if entry.get("type") != instance.key:
+                continue
+            if entry.get("variant") != instance.structure_id:
+                continue
+            entry_origin = _entry_origin(entry)
+            if entry_origin is None:
+                continue
+            if entry_origin == origin:
+                # 完全相同优先，直接定案
+                best = pos
+                break
+            distance = max(abs(entry_origin[0] - origin[0]),
+                           abs(entry_origin[1] - origin[1]))
+            if distance <= MERGE_RADIUS_CHUNKS and best is None:
+                best = pos
+
+        if best is None:
+            outcome.emitted.append(index)
+            continue
+
+        entry = previous[best]
+        previous_trust = _entry_trust(entry)
+        if previous_trust == "center" or trust != "center":
+            # 历史那份不比本次差：保留历史，不重复写 NBT
+            used.add(best)
+            outcome.suppress.add(index)
+            outcome.carried.append(entry)
+        else:
+            # 历史是 estimate、本次是 center：升级（本次更准）
+            used.add(best)
+            outcome.emitted.append(index)
+            outcome.stats["upgraded"] = outcome.stats.get("upgraded", 0) + 1
+
+    for pos, entry in enumerate(previous):
+        if pos not in used:
+            outcome.carried.append(entry)
+
+    outcome.stats["carried"] = len(outcome.carried)
+    outcome.stats["emitted"] = len(outcome.emitted)
+    outcome.stats["suppressed"] = len(outcome.suppress)
+    outcome.stats.setdefault("upgraded", 0)
+    outcome.stats["session"] = session_index
+    return outcome
+
+
+def merge_unclassified(
+    previous_report: dict[str, Any] | None,
+    unclassified: list[dict[str, Any]],
+    limit: int = MAX_UNCLASSIFIED,
+) -> list[dict[str, Any]]:
+    """历史 + 本次的未分类可疑区域取并集（去重，保留顺序）"""
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple] = set()
+
+    def _key(item: dict[str, Any]) -> tuple:
+        return (
+            item.get("dimension"),
+            item.get("type"),
+            tuple(item.get("anchor_counts", {}).items()),
+        )
+
+    sources: list[dict[str, Any]] = []
+    if isinstance(previous_report, dict):
+        old = previous_report.get("unclassified")
+        if isinstance(old, list):
+            sources.extend(item for item in old if isinstance(item, dict))
+    sources.extend(unclassified)
+
+    for item in sources:
+        key = _key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+        if len(merged) >= limit:
+            break
+    return merged

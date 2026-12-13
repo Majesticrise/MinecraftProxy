@@ -952,10 +952,27 @@ EXPECTED_CENTER_VARIANTS = {
 class _StubExtractor:
     """只记录调用的假提取器，用于验证「探路失败就不写 NBT」"""
 
-    def __init__(self, report_results: list[bool]):
-        self.report_results = list(report_results)
+    def __init__(
+        self,
+        report_results: list[bool] | None = None,
+        probe_results: list[bool] | None = None,
+        previous: dict | None = None,
+    ):
+        self.report_results = list(report_results or [])
+        self.probe_results = list(probe_results or [])
+        self.previous = previous
         self.reports: list[dict] = []
+        self.probes = 0
         self.nbt_writes: list[tuple] = []
+
+    def read_structure_report(self) -> dict | None:
+        return self.previous
+
+    def probe_structure_report(self) -> bool:
+        self.probes += 1
+        if self.probe_results:
+            return self.probe_results.pop(0)
+        return True
 
     def write_structure_report(self, payload: dict) -> bool:
         self.reports.append(payload)
@@ -1018,7 +1035,7 @@ def test_variant_trust_and_json() -> None:
 
     # 探路失败 -> 一个 NBT 都不写
     async def run_probe_fail() -> _StubExtractor:
-        stub = _StubExtractor([False])
+        stub = _StubExtractor(probe_results=[False])
         parser = ProtocolParser(structures=True)
         parser.registry = REGISTRY
         parser.protocol_version = 774
@@ -1028,16 +1045,14 @@ def test_variant_trust_and_json() -> None:
         return stub
 
     stub = asyncio.run(run_probe_fail())
-    check("探路失败时只写了一次报告（占位）", len(stub.reports) == 1,
-          str(len(stub.reports)))
-    check("探路报告 status 为 writing",
-          stub.reports[0].get("status") == "writing")
+    check("探路失败时一次探路", stub.probes == 1, str(stub.probes))
+    check("探路失败时完全不写报告", stub.reports == [], str(len(stub.reports)))
     check("探路失败时完全不写 NBT", stub.nbt_writes == [],
           str(stub.nbt_writes))
 
     # 探路成功、最终写失败 -> NBT 仍写入，不抛异常
     async def run_final_fail() -> _StubExtractor:
-        stub = _StubExtractor([True, False])
+        stub = _StubExtractor(report_results=[False])
         parser = ProtocolParser(structures=True)
         parser.registry = REGISTRY
         parser.protocol_version = 774
@@ -1047,14 +1062,14 @@ def test_variant_trust_and_json() -> None:
         return stub
 
     stub = asyncio.run(run_final_fail())
-    check("探路 + 最终各写一次报告", len(stub.reports) == 2,
+    check("最终报告只写一次（探路不再写主文件）", len(stub.reports) == 1,
           str(len(stub.reports)))
     check("最终写失败时 NBT 仍然写入", len(stub.nbt_writes) > 0,
           str(stub.nbt_writes))
 
     # 空结构会话也要写 JSON
     async def run_empty() -> _StubExtractor:
-        stub = _StubExtractor([])
+        stub = _StubExtractor()
         parser = ProtocolParser(structures=True)
         parser.registry = REGISTRY
         parser.protocol_version = 774
@@ -1076,6 +1091,234 @@ def test_variant_trust_and_json() -> None:
     check("空结构会话不写 NBT", stub.nbt_writes == [])
 
 
+
+# ---------------------------------------------------------------------------
+# 16. 跨会话累积与探路旁路
+# ---------------------------------------------------------------------------
+def _run_session(
+    tmp: str,
+    chunks: list[ParsedChunk],
+    structures_nbt: str = "full",
+) -> dict:
+    """在同一个 world_dir 上跑一次完整会话，返回写出的报告"""
+
+    async def run() -> None:
+        extractor = ChunkExtractor(tmp)
+        parser = ProtocolParser(
+            world_dir=tmp, structures=True, structures_nbt=structures_nbt)
+        parser.registry = REGISTRY
+        parser.data_version = 4189
+        parser.protocol_version = 774
+        parser.dimension_name = "minecraft:overworld"
+        parser.on_chunk_complete = extractor.save_chunk
+        parser.task_tracker = extractor.track_write
+        parser.on_container_items = extractor.update_container_items
+        for chunk in chunks:
+            parser._emit_chunk(chunk)
+        await extractor.drain()
+        await parser.finalize_captures(tmp, extractor)
+        await extractor.shutdown()
+
+    asyncio.run(run())
+    with open(os.path.join(tmp, "structures.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _origins(report: dict, dimension: str = "minecraft:overworld") -> list[list[int]]:
+    return [item["origin_chunk"]
+            for item in report.get("dimensions", {}).get(dimension, [])]
+
+
+def _bell_village(chunk_x: int, chunk_z: int) -> ParsedChunk:
+    """只有钟 + 堆肥桶的村庄（钟存在 -> center）"""
+    base_x = chunk_x * 16
+    base_z = chunk_z * 16
+    return make_chunk(chunk_x, chunk_z, [
+        (base_x + 4, 65, base_z + 4, state("minecraft:bell",
+                                           {"attachment": "floor",
+                                            "facing": "north",
+                                            "powered": "false"})),
+        (base_x + 6, 65, base_z + 4, state("minecraft:composter", {"level": "0"})),
+    ])
+
+
+def test_cross_session() -> None:
+    print("\n[16] 跨会话累积与探路旁路")
+
+    # 1) 两次会话各找一个村庄：并集，前一个不丢
+    tmp = tempfile.mkdtemp()
+    try:
+        first = _run_session(tmp, [_bell_village(3, -2)])
+        check("首次会话只有 1 条", len(_origins(first)) == 1, str(_origins(first)))
+        check("首次会话 sessions 为 1", first.get("sessions") == 1,
+              str(first.get("sessions")))
+
+        second = _run_session(tmp, [_bell_village(20, 20)])
+        origins = _origins(second)
+        check("第二次会话后仍有 2 条（不覆盖）", len(origins) == 2, str(origins))
+        check("第一次找到的村庄还在", [3, -2] in origins, str(origins))
+        check("第二次找到的村庄也在", [20, 20] in origins, str(origins))
+        check("sessions 累加到 2", second.get("sessions") == 2,
+              str(second.get("sessions")))
+        check("保留 first_generated_at",
+              bool(second.get("first_generated_at")),
+              str(second.get("first_generated_at")))
+        check("merge_stats 记录了沿用数",
+              second.get("merge_stats", {}).get("carried") == 1,
+              str(second.get("merge_stats")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 2) 同一村庄被两次识别（钟位置固定 -> origin 相同）：只留 1 条
+    tmp = tempfile.mkdtemp()
+    try:
+        _run_session(tmp, [_bell_village(3, -2)])
+        again = _run_session(tmp, [_bell_village(3, -2)])
+        check("重复识别同一村庄只留 1 条",
+              len(_origins(again)) == 1, str(_origins(again)))
+        check("重复识别计入 carried",
+              again.get("merge_stats", {}).get("carried") == 1,
+              str(again.get("merge_stats")))
+        check("重复识别不产生新条目",
+              again.get("merge_stats", {}).get("emitted") == 0,
+              str(again.get("merge_stats")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 3) 会话 1 有钟（center）+ 会话 2 无钟（estimate，质心漂移）：保留 center
+    tmp = tempfile.mkdtemp()
+    try:
+        _run_session(tmp, [_bell_village(3, -2)])
+        degraded = _run_session(tmp, [_village_no_bell(3, -2)])
+        entries = degraded.get("dimensions", {}).get("minecraft:overworld", [])
+        check("退化识别后仍只有 1 条", len(entries) == 1, str(_origins(degraded)))
+        if entries:
+            check("保留的是 center 那份",
+                  entries[0].get("origin_trust") == "center",
+                  str(entries[0].get("origin_trust")))
+            check("保留的是钟给的坐标",
+                  entries[0].get("origin_source") == "center_block",
+                  str(entries[0].get("origin_source")))
+        check("退化那次被抑制",
+              degraded.get("merge_stats", {}).get("suppressed") == 1,
+              str(degraded.get("merge_stats")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 4) 会话 1 无钟（estimate）+ 会话 2 有钟（center）：升级
+    tmp = tempfile.mkdtemp()
+    try:
+        _run_session(tmp, [_village_no_bell(3, -2)])
+        upgraded = _run_session(tmp, [_bell_village(3, -2)])
+        entries = upgraded.get("dimensions", {}).get("minecraft:overworld", [])
+        check("升级后只有 1 条", len(entries) == 1, str(_origins(upgraded)))
+        if entries:
+            check("升级后为 center",
+                  entries[0].get("origin_trust") == "center",
+                  str(entries[0].get("origin_trust")))
+        check("升级计入 upgraded",
+              upgraded.get("merge_stats", {}).get("upgraded") == 1,
+              str(upgraded.get("merge_stats")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 5) 同类型但相距 > MERGE_RADIUS：两条都留
+    tmp = tempfile.mkdtemp()
+    try:
+        _run_session(tmp, [_bell_village(0, 0)])
+        far = _run_session(tmp, [_bell_village(20, 20)])
+        check("相距很远的两座村庄都保留",
+              len(_origins(far)) == 2, str(_origins(far)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 6) 旧报告损坏：不崩，按首次会话处理
+    tmp = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(tmp, "structures.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{ 这不是 JSON")
+        recovered = _run_session(tmp, [_bell_village(3, -2)])
+        check("坏报告不阻塞本轮", len(_origins(recovered)) == 1,
+              str(_origins(recovered)))
+        check("坏报告时 sessions 重新从 1 计",
+              recovered.get("sessions") == 1,
+              str(recovered.get("sessions")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 7) 探路走旁路：主文件在探路阶段不被改写
+    tmp = tempfile.mkdtemp()
+    try:
+        _run_session(tmp, [_bell_village(3, -2)])
+        report_path = os.path.join(tmp, "structures.json")
+        with open(report_path, "rb") as fh:
+            before = fh.read()
+        probe_path = os.path.join(tmp, "structures.json.probe")
+
+        async def probe_only() -> bool:
+            extractor = ChunkExtractor(tmp)
+            ok = extractor.probe_structure_report()
+            return ok
+
+        check("探路成功", asyncio.run(probe_only()))
+        with open(report_path, "rb") as fh:
+            after = fh.read()
+        check("探路不改写主文件", before == after)
+        check("探路用完即删", not os.path.exists(probe_path))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 8) --structures-nbt off：只累积报告，不写 NBT
+    tmp = tempfile.mkdtemp()
+    try:
+        off = _run_session(tmp, [_bell_village(3, -2)], structures_nbt="off")
+        entries = off.get("dimensions", {}).get("minecraft:overworld", [])
+        check("nbt off 时仍写报告", len(entries) == 1, str(len(entries)))
+        if entries:
+            check("nbt off 时 wrote_nbt 为 False",
+                  entries[0].get("wrote_nbt") is False,
+                  str(entries[0].get("wrote_nbt")))
+        check("nbt off 时报告 status 为 complete",
+              off.get("status") == "complete", str(off.get("status")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 9) merge_with_previous 纯函数：历史条目缺 origin_trust 时按旧字段推断
+    legacy_entry = {
+        "dimension": "minecraft:overworld",
+        "type": "village",
+        "variant": "minecraft:village_plains",
+        "origin_chunk": [3, -2],
+        "origin_is_estimate": False,
+    }
+    collector = S.StructureCollector(protocol_version=774)
+    collector.add_chunk("minecraft:overworld", 3, -2,
+                        S.scan_chunk(_bell_village(3, -2), REGISTRY))
+    instances, _ = collector.finalize()
+    outcome = S.merge_with_previous(
+        instances,
+        {"dimensions": {"minecraft:overworld": [legacy_entry]}})
+    check("旧格式条目（只有 origin_is_estimate）被识别为 center",
+          outcome.stats.get("carried") == 1, str(outcome.stats))
+    check("旧格式 center 条目会抑制本次 NBT 写入",
+          outcome.emitted == [] and len(outcome.suppress) == 1,
+          str(outcome.stats))
+
+    # 10) unclassified 跨会话取并集
+    prev = {"unclassified": [
+        {"dimension": "minecraft:overworld", "type": "village",
+         "anchor_counts": {"minecraft:bell": 1}}]}
+    merged = S.merge_unclassified(prev, [
+        {"dimension": "minecraft:overworld", "type": "village",
+         "anchor_counts": {"minecraft:bell": 1}},
+        {"dimension": "minecraft:overworld", "type": "mansion",
+         "anchor_counts": {"minecraft:white_wool": 2}},
+    ])
+    check("unclassified 去重后为 2 条", len(merged) == 2, str(len(merged)))
+    check("unclassified 保留历史那条", merged[0]["type"] == "village")
+
+
 def main() -> int:
     print("=" * 72)
     print("  结构识别与回填（structures.starts / References）")
@@ -1095,6 +1338,7 @@ def main() -> int:
     test_end_to_end()
     test_origin_trust()
     test_variant_trust_and_json()
+    test_cross_session()
 
     print("\n" + "=" * 72)
     if FAIL:

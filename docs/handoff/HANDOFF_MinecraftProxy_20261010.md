@@ -1212,6 +1212,17 @@ python tools/precheck.py mc.example.com:25565 --probe-login --protocol 773
 
 ### 死代码清理记录
 
+**2026-12-13（第二十八轮，2.7.9，25 套件 1677 断言、ruff、mypy 32 文件复验通过）**：
+
+| 类别 | 文件 | 改动 |
+|---|---|---|
+| **实测缺陷** | （问题） | 同一 `world_dir` 跑两次会话（断线重连/继续探索，真实用法）：会话 1 找到村庄 A `[3,-2]`，会话 2 找到 B `[20,20]`，**会话 2 结束后 JSON 只剩 B，A 消失**，而 A 的 `starts` 仍在 `.mca` 里。消费方以 JSON 为权威路径就会静默丢掉真实结构。第二个缺陷更危险：探路把主文件改写成 `status="writing"` + 空 `dimensions`，本次会话崩溃就会让上一份完整报告被「`status != complete` 全量降级」一起废掉 |
+| **探路旁路** | `core/chunk_extractor.py` | 新增 `probe_structure_report()`：写 `<world_dir>/structures.json.probe`（`fsync` + `os.replace`）后删除，只验证目录可写，**不碰主文件**。新增 `read_structure_report()`：读历史报告，缺失返回 None，解析失败只 WARNING 并返回 None（坏文件不阻塞整轮）。`write_structure_report()` 语义不变 |
+| **跨会话累积** | `core/structures.py` | 新增 `MERGE_RADIUS_CHUNKS = 4`、`MergeOutcome`（`suppress` / `carried` / `emitted` / `stats`）、`merge_with_previous()`、`merge_unclassified()`。匹配按 `dimension + type + variant` 过滤后比 origin：①origin 完全相同 → 保留历史、本次不写 NBT；②历史 center + 本次 estimate 且距离 ≤ 4 → 保留历史、本次不写 NBT（村庄缺钟时质心会漂移，这是**唯一会产生互斥观测**的危险组合）；③历史 estimate + 本次 center → 升级；④其余两条都留。`_entry_trust()` 兼容 2.7.7 及更早（只有 `origin_is_estimate`）的报告 |
+| **收尾重排** | `core/protocol.py` | `_finalize_structures()` 改为：读历史 → `merge_with_previous` → 旁路探路 → **只对 `outcome.emitted` 写 NBT** → 最终报告 = `carried` + `emitted`。payload 新增 `sessions` / `first_generated_at` / `merge_stats`；`contract` 增补 `json_accumulates_across_sessions` / `merge_key` / `merge_note`，并改写 `status_semantics`（`writing` 现在只可能是 2.7.8 及更早的崩溃残留）。日志新增「第 N 次会话，累积 X 条（新增/沿用/抑制重复/升级）」 |
+| **测试** | `tests/structures_test.py` | 199 → 230：新增第 16 节——两次会话并集（A 不丢）、`sessions` 累加、重复识别只留 1 条且抑制 NBT、`center`+`estimate` 保留 center、`estimate→center` 升级、相距 > 4 区块两条都留、旧报告损坏不崩、**探路不改写主文件（字节比对）且用完即删**、`--structures-nbt off` 只累积报告、旧格式条目（只有 `origin_is_estimate`）被正确判为 center、`unclassified` 并集去重。同时把 `_StubExtractor` 适配新 API（`probe_structure_report` / `read_structure_report`） |
+| **文档** | `README.md` / 本文档 | 消费契约补「探路走旁路，崩溃不会降级上一份」「报告跨会话累积（`sessions` / `merge_stats`）」「重复识别取舍规则」；明确声明残余限制：`estimate → center` 升级时旧区块的 `starts` 不回溯删除，只读 NBT 可能看到两条，以 JSON 条目为准。断言数 1646 → 1677 |
+
 **2026-12-13（第二十七轮，2.7.8，25 套件 1646 断言、ruff、mypy 32 文件复验通过）**：
 
 | 类别 | 文件 | 改动 |
@@ -1634,7 +1645,7 @@ level.dat 字段数: 23 | 世界名: e2e_world
 - [x] 版本号明确（`MinecraftProxy 2.5.1`、Python 3.11.2、mypy 2.4.0、ruff 0.17.0）
 - [x] 路径与文件名真实存在（全部经 `Get-ChildItem` / `Select-String` 核实）
 - [x] 行号引用已按 2026-12-04 代码重新核对（`chunk_format.py` 1796 行、`protocol.py` 1275 行）
-- [x] 测试与静态检查数字已按 2026-12-13 实测更新（25 套件 / 1646 断言 / mypy 32 文件）
+- [x] 测试与静态检查数字已按 2026-12-13 实测更新（25 套件 / 1677 断言 / mypy 32 文件）
 - [x] API 示例完整（含参数表、CLI 请求、实测 stdout 响应、错误码表）
 - [x] 配置示例含实际值（`pyproject.toml` 真实片段）
 - [x] 部署步骤已验证可执行（`mypy` / `ruff` / `run_tests.py` 均已实际运行通过）

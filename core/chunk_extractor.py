@@ -903,6 +903,46 @@ class ChunkExtractor:
         return await self.anvil_writer.read_modify_write(
             chunk_x, chunk_z, dimension, mutate)
 
+    def read_structure_report(self) -> dict[str, Any] | None:
+        """读上一次会话写下的 `structures.json`
+
+        文件缺失返回 None；内容坏了只告警、返回 None —— 不能让一个损坏的
+        报告把整轮结构识别挡掉（下次会话会重新累积）。
+        """
+        path = Path(self.world_dir) / "structures.json"
+        try:
+            if not path.exists():
+                return None
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception as exc:
+            logger.warning(f"读取旧 structures.json 失败（按首次会话处理）: {exc}")
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("dimensions"), dict):
+            logger.warning("旧 structures.json 结构不符，按首次会话处理")
+            return None
+        return data
+
+    def probe_structure_report(self) -> bool:
+        """验证报告目录可写（写到旁路文件，**不动主文件**）
+
+        为什么走旁路：主文件里可能是上一次会话的完整报告。若在这里把它改成
+        `status=writing`，本次会话一旦崩溃，消费方会因「status != complete
+        全量降级」把上一次的好数据一起废掉。
+        """
+        path = Path(self.world_dir) / "structures.json.probe"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"status": "probe"}, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.remove(path)
+            return True
+        except Exception as exc:
+            logger.error(f"structures.json 探路失败: {exc}")
+            return False
+
     def write_structure_report(self, payload: dict[str, Any]) -> bool:
         """写 `<world_dir>/structures.json`（临时文件 + 原子替换）"""
         path = Path(self.world_dir) / "structures.json"

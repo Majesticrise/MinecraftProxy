@@ -63,6 +63,8 @@ from .packet_ids import (
 )
 from .structures import (
     StructureCollector,
+    merge_unclassified,
+    merge_with_previous,
     origin_trust_table,
     scan_chunk,
     summarize,
@@ -1540,12 +1542,34 @@ class ProtocolParser:
             return
 
         version = self.protocol_version
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+
+        # 历史报告：world_dir 会被多次会话写入，报告必须累积而不是覆盖
+        previous = extractor.read_structure_report()
+        previous_sessions = 0
+        first_generated: str | None = None
+        if isinstance(previous, dict):
+            try:
+                previous_sessions = max(1, int(previous.get("sessions") or 1))
+            except (TypeError, ValueError):
+                previous_sessions = 1
+            first_generated = (
+                previous.get("first_generated_at")
+                or previous.get("generated_at")
+                or None)
+        session_index = previous_sessions + 1
+        outcome = merge_with_previous(instances, previous, session_index)
+        merged_unclassified = merge_unclassified(previous, unclassified)
+
         base_payload: dict[str, Any] = {
             "version": __version__,
-            "generated_at": datetime.now().astimezone().isoformat(
-                timespec="seconds"),
+            "generated_at": now,
+            "first_generated_at": first_generated or now,
+            "sessions": session_index,
+            "merge_stats": outcome.stats,
             "note": "结构由客户端侧方块签名聚类推断，服务器从不下发结构数据；"
-                    "origin_trust=estimate 的 ChunkX/ChunkZ 只是估算",
+                    "origin_trust=estimate 的 ChunkX/ChunkZ 只是估算；"
+                    "本报告跨会话累积（sessions 为会话数）",
             "nbt_mode": self.structures_nbt,
             # 按类型给坐标可信度，消费方可离线套用（不需要读这个文件）
             "type_trust": origin_trust_table(version),
@@ -1570,36 +1594,44 @@ class ProtocolParser:
                     "（有中心标记方块时另有 center_block）",
                 "json_required_with_nbt": True,
                 "status_semantics":
-                    "writing = 探路占位（NBT 还没写或最终报告没写成），"
-                    "complete = 报告已完整；见 writing 请勿当作 center 使用",
+                    "complete = 报告已完整；writing 只可能来自 2.7.8 及更早的"
+                    "崩溃残留（2.7.9 起探路改走 structures.json.probe，"
+                    "不会把主文件改成 writing），见到请按不可信处理",
                 "origin_trust_precedence":
                     "origin_trust 是生效值；NBT-only 路径只能按 variant_trust，"
                     "JSON 路径应读 origin_trust（等价于 origin_accuracy + "
                     "origin_source 自行推导）",
+                "json_accumulates_across_sessions": True,
+                "merge_key":
+                    "dimension + type + variant + origin_chunk"
+                    "（origin 偏差 <= 4 区块且历史为 center 时视为同一结构）",
+                "merge_note":
+                    "同一结构被多次会话识别时保留 center 那份；"
+                    "estimate 那次的 NBT 不重复回填。estimate -> center "
+                    "升级时旧区块里的 starts 不会被回溯删除",
             },
         }
 
-        # 1) 探路：先确认报告写得出去，再动 NBT
-        # 没有实例时不会写 NBT，也就不需要探路
+        # 1) 探路：确认报告目录可写（走旁路文件，不动主文件）
+        # 没有要回填的实例时不需要探路
         nbt_enabled = self.structures_nbt != "off"
-        if nbt_enabled and instances:
-            probe = dict(base_payload, status="writing", dimensions={},
-                         unclassified=[])
-            if not extractor.write_structure_report(probe):
-                logger.error(
-                    "structures.json 无法写入，跳过 NBT 回填"
-                    "（避免出现「只有 NBT 没有报告」的存档）")
-                logger.info(summarize(instances))
-                return
+        if (nbt_enabled and outcome.emitted
+                and not extractor.probe_structure_report()):
+            logger.error(
+                "structures.json 无法写入，跳过 NBT 回填"
+                "（避免出现「只有 NBT 没有报告」的存档）")
+            logger.info(summarize(instances))
+            return
 
-        # 2) 回填 NBT
+        # 2) 回填 NBT（只写本次新识别/升级的实例，历史已写过的不重复写）
         written_origins: set[tuple[str, int, int]] = set()
         nbt_chunks = 0
         plan: dict[tuple[str, int, int], tuple[dict, dict]] = {}
-        if nbt_enabled:
+        to_write = [instances[index] for index in outcome.emitted]
+        if nbt_enabled and to_write:
             try:
                 plan = write_plan(
-                    instances,
+                    to_write,
                     include_children=(self.structures_nbt == "full"))
             except Exception as exc:
                 logger.error(f"结构 NBT 生成失败: {exc}")
@@ -1620,17 +1652,24 @@ class ProtocolParser:
                  instance.origin_chunk[1]) in written_origins)
             instance.nbt_mode = self.structures_nbt
 
-        # 3) 最终报告（wrote_nbt 已经确定）
+        # 3) 最终报告 = 历史保留 + 本次新增（wrote_nbt 已经确定）
         dimensions: dict[str, list[dict[str, Any]]] = {}
-        for instance in instances:
+        for entry in outcome.carried:
+            dimension = str(entry.get("dimension"))
+            cleaned = {
+                key: value for key, value in entry.items() if key != "dimension"
+            }
+            dimensions.setdefault(dimension, []).append(cleaned)
+        for instance in to_write:
             dimensions.setdefault(instance.dimension, []).append(
                 instance.to_json())
         payload = dict(base_payload, status="complete",
-                       dimensions=dimensions, unclassified=unclassified)
+                       dimensions=dimensions,
+                       unclassified=merged_unclassified)
         if not extractor.write_structure_report(payload) and nbt_enabled:
             logger.error(
-                "structures.json 最终写入失败，文件里仍是 status=writing；"
-                "NBT 已回填，但消费方不应把它当作 center 使用")
+                "structures.json 最终写入失败；主文件仍是上一次会话的完整报告，"
+                "本次回填的 NBT 没有对应条目，请勿据此判定 center")
 
         # 4) 日志
         logger.info(summarize(instances))
@@ -1639,6 +1678,12 @@ class ProtocolParser:
             logger.info(
                 f"结构坐标: 可精确使用 {trusted} 个 / 仅估算 "
                 f"{len(instances) - trusted} 个")
+        logger.info(
+            f"结构报告: 第 {session_index} 次会话，累积 "
+            f"{len(outcome.carried) + len(to_write)} 条"
+            f"（本次新增 {len(to_write)} / 沿用 {len(outcome.carried)}"
+            f" / 抑制重复 {len(outcome.suppress)}"
+            f" / 升级 {outcome.stats.get('upgraded', 0)}）")
         fell_back = [
             item for item in instances
             if item.origin_accuracy == "center"

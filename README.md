@@ -26,7 +26,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **方块改动追平** | `Block Change` / `Multi Block Change` 逐格记录，区块未落盘并进内存、已落盘原子读改写，会话结束再兜底补写——导出的就是**退出那一刻**的方块状态 |
 | **世界时间/难度** | `Update Time` / `Game State Change` / `Server Difficulty` 写进 `level.dat` 的 `DayTime` / `GameType` / `Difficulty` |
 | **方块实体更新** | 区块发出后改动的告示牌文字、置物架（Shelf，1.21.9，可放 3 格物品）等方块实体，由 `Block Entity Data` 包按坐标合并回区块（去重 / 缺 `id` 自动继承 / 按维度隔离），会话收尾兜底写盘 |
-| **结构识别** | 服务器从不下发结构数据（`Map Chunk` 从 1.13 到 1.21 都没有结构字段），因此按「方块签名 + 聚类」在客户端侧推断村庄 / 要塞 / 林地府邸 / 试炼密室等 14 类结构（另识别地牢、紫水晶洞两个地物，只进 JSON），再按真实 1.21.10 的格式写回存档：`structures.starts`（键是**变体 ID**，带 `Children` jigsaw 片段）与 `structures.References`（**Compound**，`结构ID → LongArray`，x 低 32 位 / z 高 32 位）；同时输出 `structures.json` 便于外部工具读取。判定不成立就什么都不写（不伪造），置信度分 `high` / `medium` / `low`；坐标按变体分 `center` / `estimate` 两档（`type_trust` / `variant_trust`），每个实例带生效值 `origin_trust` 与三种候选坐标；写 NBT 前先写 `status=writing` 的探路报告，保证 **JSON 必定随 NBT 一起产出**；`--no-structures` 关闭，`--structures-nbt {off,starts,full}` 控制回填粒度 |
+| **结构识别** | 服务器从不下发结构数据（`Map Chunk` 从 1.13 到 1.21 都没有结构字段），因此按「方块签名 + 聚类」在客户端侧推断村庄 / 要塞 / 林地府邸 / 试炼密室等 14 类结构（另识别地牢、紫水晶洞两个地物，只进 JSON），再按真实 1.21.10 的格式写回存档：`structures.starts`（键是**变体 ID**，带 `Children` jigsaw 片段）与 `structures.References`（**Compound**，`结构ID → LongArray`，x 低 32 位 / z 高 32 位）；同时输出 `structures.json` 便于外部工具读取。判定不成立就什么都不写（不伪造），置信度分 `high` / `medium` / `low`；坐标按变体分 `center` / `estimate` 两档（`type_trust` / `variant_trust`），每个实例带生效值 `origin_trust` 与三种候选坐标；写 NBT 前用旁路文件探路，保证 **JSON 必定随 NBT 一起产出**，且**报告跨会话累积**不覆盖；`--no-structures` 关闭，`--structures-nbt {off,starts,full}` 控制回填粒度 |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
 | **免安装 exe / 自动构建** | GitHub Actions 自动构建 Windows onedir 免安装包（`MinecraftProxy.exe` + `_internal/`，**非单文件**）与 `mc-mirror-agent.jar`；打 `v*` tag 自动发布到 Release，用户无需装 Python |
 
@@ -476,7 +476,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 25 个套件共 1646 条断言，全部通过：
+当前 25 个套件共 1677 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -498,7 +498,7 @@ python tests/audit.py              # 能力边界审计
 | `legacy112_test.py` | 251 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
 | `srv_test.py` | 32 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
 | `protocol_774_test.py` | 91 | **1.21.11 兼容性**（配置阶段包表与方向别名 / 求值器 native 类型 / **LpVec3 编解码（Wiki 四组样向量 + 静止单字节）** / 774 Spawn Entity·Teleport·Sync Entity Position / 静止与移动矿车 / 容器覆盖统计 / Synchronize Player Position / Map Data 图标 / 压缩帧有界解压 / 路径穿越与 NBT 钳制 / `.mcc` 外置区块 / **方块增量（Block Change·Multi Block Change·Update Light）与 level.dat 时间难度**） |
-| `structures_test.py` | 199 | **结构识别与回填**（签名表自检 / 长整型打包对照真实值 / 扫描三种节布局 / 切比雪夫聚类 / 变体解析与负向降级 / `starts` 键集合与 jigsaw 子键**逐键对照真实 1.21.10 世界** / `References` 合并与去重 / 写盘计划 / NBT 往返 / 协议层与 CLI 接线 / **端到端落盘并读回 `.mca` 与 `structures.json`** / origin 分级与钟优先 / 变体级信任表与协议过滤 / 探路失败跳过 NBT） |
+| `structures_test.py` | 230 | **结构识别与回填**（签名表自检 / 长整型打包对照真实值 / 扫描三种节布局 / 切比雪夫聚类 / 变体解析与负向降级 / `starts` 键集合与 jigsaw 子键**逐键对照真实 1.21.10 世界** / `References` 合并与去重 / 写盘计划 / NBT 往返 / 协议层与 CLI 接线 / **端到端落盘并读回 `.mca` 与 `structures.json`** / origin 分级与钟优先 / 变体级信任表与协议过滤 / 探路失败跳过 NBT / **跨会话累积与重复抑制**） |
 | `protosession_test.py` | 57 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
 | `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
@@ -614,10 +614,19 @@ ruff check .
   「这个类型原则上准不准」，`origin_source` 是「这次靠什么定的位」；村庄缺钟时
   会退化成 `origin_accuracy=center` + `origin_source=anchor_centroid` +
   `origin_trust=estimate`，据此降级即可。
-- **`structures.json` 必定随 NBT 一起产出**：写 NBT 前会先写一份
-  `status="writing"` 的探路报告，探路失败就整段跳过 NBT，不会出现
-  「有 NBT 没报告」的存档；最终报告写成功后置 `status="complete"`。
-  看到 `writing` 说明报告没写完，请勿把其中的 `center` 当真。
+- **`structures.json` 必定随 NBT 一起产出**：写 NBT 前先做一次**探路**
+  （写旁路文件 `structures.json.probe` 验证目录可写，**不动主文件**），
+  探路失败就整段跳过 NBT，不会出现「有 NBT 没报告」的存档。
+  探路走旁路意味着**本次会话崩溃不会把上一份完整报告改成不可信状态**。
+- **报告跨会话累积**：同一个 `--world-dir` 会被多次会话写入（断线重连、
+  继续探索），`.mca` 是累积的，报告也累积而不是覆盖。`sessions` 是累计
+  会话数，`first_generated_at` 是首轮时间，`merge_stats` 记录本次
+  「新增 / 沿用 / 抑制重复 / 升级」各多少条。
+- **重复识别时的取舍**：同一结构（`dimension + type + variant`，且 origin
+  偏差 ≤ 4 区块）被两次会话识别时，保留 `center` 那份，`estimate` 那次的
+  NBT **不重复回填**，避免在另一个区块再写一份互斥的 `starts`。
+  已知例外：`estimate → center` 升级时，旧区块里的 `starts` 不会被回溯删除，
+  所以只读 NBT 的路径可能看到两条；以 JSON 条目为准。
 - `origin_candidates` 给出 `centroid` / `bbox_center` / `bbox_min_corner`
   （有中心标记方块时另有 `center_block`）三种候选，供离线比对该用哪条规则。
 - **新增 `center` 类型时的同步清单**：① 改 `core/structures.py` 签名表一行
