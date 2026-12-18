@@ -587,6 +587,15 @@ ruff check .
     （1.14+），职业 id 越界时整条放弃（不写 `VillagerData` 也不写 `Offers`，
     因为原版职业为 `none` 时打不开交易界面）。**这两张表没有离线样本可校验**，
     若发现导出后村民职业不对，`--debug` 会打印原始 id。
+    **等级/经验**：`Trade List` 里的 `villagerLevel`/`experience` 是打开交易界面时
+    服务器的当前值，与元数据里的等级**取较大值**落盘；`Xp` 优先写交易界面的
+    累计经验，没打开过交易界面时按等级下限重建（0/10/70/150/250，与原版
+    `VillagerRebuildLevelAndXpFix` 一致）；26.1+（DataVersion 4763+）另写
+    `VillagerDataFinalized: 1b`。等级是普通字段，26.2 客户端不会按 Xp 重算它，
+    数据修复器也只在 1.14 之前的老世界上动等级——导出后等级不对，先看
+    `--debug` 日志里的「元数据等级 / 交易等级」两个数。
+    实体离开视野（`Destroy Entities`）后其 `extra`（交易、装备、村民数据）按
+    UUID 暂存，重新出现时恢复，不用再开一次交易界面。
   - **玩家背包 / 末影箱不捕获**：要接 `Set Player Inventory` 与 `Set Slot(window=0)`，
     还要写 `playerdata/<uuid>.dat`（`Inventory`/`EnderItems`/`Pos`/`Health`），
     工作量约等于半个新模块。

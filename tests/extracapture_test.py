@@ -559,6 +559,99 @@ def test_villager_trades():
     check("Offers" in trader_entry, "流浪商人写 Offers")
 
 
+def _trade_list_payload(level=4, experience=123):
+    """构造 774 版 packet_trade_list 负载：1 条交易 + 等级 + 经验"""
+    out = bytearray()
+    out += write_varint(3)                       # windowId
+    out += write_varint(1)                       # trades 数量
+    out += write_varint(1) + write_varint(2) + write_varint(0)   # 买入: 石头×2，无组件
+    out += write_varint(1) + write_varint(2)     # 卖出: 钻石×1
+    out += write_varint(0) + write_varint(0)     # added/removed 组件数
+    out += b"\x00"                               # inputItem2: 无
+    out += b"\x00"                               # tradeDisabled: false
+    out += struct.pack(">iiiif", 1, 12, 5, 0, 0.05)   # uses/maxUses/xp/specialPrice/priceMultiplier
+    out += struct.pack(">i", 0)                  # demand
+    out += write_varint(level) + write_varint(experience)
+    out += b"\x01\x01"                           # isRegularVillager / canRestock
+    return bytes(out)
+
+
+def test_trade_list_parse():
+    """Trade List 解析出等级与经验（26.1+/774 结构）"""
+    import json
+
+    from core.containers import parse_trade_list
+    from core.protocol_json import PacketTypeEvaluator
+
+    proto_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "core", "data", "protocol_774.json")
+    if not os.path.exists(proto_path):
+        print("  [SKIP] 缺少 protocol_774.json")
+        return
+    with open(proto_path, encoding="utf-8") as fh:
+        proto = json.load(fh)
+    evaluator = PacketTypeEvaluator.for_clientbound(proto)
+
+    parsed = parse_trade_list(
+        _trade_list_payload(level=4, experience=123), ITEM_NAMES, evaluator)
+    check(parsed is not None, "Trade List 解析成功")
+    if parsed is not None:
+        check(parsed.window_id == 3, "窗口 id")
+        check(len(parsed.trades) == 1, "交易条数")
+        check(parsed.villager_level == 4, "等级来自 Trade List")
+        check(parsed.experience == 123, "经验来自 Trade List")
+
+    # 没有求值器：宁可放弃
+    check(parse_trade_list(_trade_list_payload(), ITEM_NAMES) is None,
+          "无求值器时返回 None")
+
+
+def test_villager_level_xp():
+    """等级取元数据/交易两者的较大值；Xp 写经验或按等级下限重建"""
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    tracker = EntityTracker()
+    tracker._remember(9, "minecraft:villager", uid, 0.0, 64.0, 0.0, 0, 0)
+    record = tracker._entities[9][1]
+    record.extra["villager_data"] = (2, 1, 2)      # 元数据只到等级 2
+    check(tracker.on_trade_list(9, [_trade()], villager_level=5, experience=260),
+          "交易带等级/经验")
+    entry = _entity_nbt(record, 5023)
+    check(int(entry["VillagerData"]["level"]) == 5, "等级取较大值")
+    check(int(entry["Xp"]) == 260, "写交易经验")
+    check(int(entry["VillagerDataFinalized"]) == 1, "26.1+ 写 VillagerDataFinalized")
+
+    # 没打开过交易界面：按等级下限重建 Xp
+    tracker._remember(10, "minecraft:villager", bytes(16), 0.0, 64.0, 0.0, 0, 0)
+    rec2 = tracker._entities[10][1]
+    rec2.extra["villager_data"] = (2, 1, 3)
+    entry2 = _entity_nbt(rec2, 5023)
+    check(int(entry2["Xp"]) == 70, "等级 3 的下限经验")
+    legacy = _entity_nbt(rec2, 4671)              # 1.21.11
+    check("VillagerDataFinalized" not in legacy, "4671 不写 Finalized")
+    check(int(legacy["Xp"]) == 70, "老版本也写 Xp")
+
+
+def test_entity_extra_cache():
+    """实体离开视野再回来，交易/村民数据不丢"""
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    tracker = EntityTracker()
+    tracker._remember(9, "minecraft:villager", uid, 0.0, 64.0, 0.0, 0, 0)
+    rec = tracker._entities[9][1]
+    rec.extra["villager_data"] = (2, 1, 3)
+    check(tracker.on_trade_list(9, [_trade()], villager_level=3, experience=70),
+          "交易挂上")
+    check(tracker.on_destroy_entities(write_varint(1) + write_varint(9)),
+          "销毁成功")
+    check(9 not in tracker._entities, "记录已移除")
+
+    tracker._remember(21, "minecraft:villager", uid, 1.0, 64.0, 1.0, 0, 0)
+    back = tracker._entities[21][1]
+    check(back.extra.get("offers") is not None, "交易保留")
+    check(back.extra.get("villager_data") == (2, 1, 3), "村民数据保留")
+    check(back.extra.get("villager_xp") == 70, "经验保留")
+
+
 def test_health_fallback():
     """属性包的 max_health 用作血量兜底，真实血量优先"""
     uid = bytes.fromhex("00112233445566778899aabbccddeeff")
@@ -646,6 +739,9 @@ def main() -> int:
     test_container_sidecar()
     test_container_sidecar_corrupt()
     test_villager_trades()
+    test_trade_list_parse()
+    test_villager_level_xp()
+    test_entity_extra_cache()
     test_health_fallback()
     test_uuid_high_bit()
     test_position_and_spawn()

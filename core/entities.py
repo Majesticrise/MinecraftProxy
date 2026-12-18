@@ -26,6 +26,8 @@ from .logger import setup_logger
 logger = setup_logger(__name__)
 
 MAX_ENTITIES = 65536          # 防御上限（真实视野内实体远少于此）
+# 已离开视野实体的 extra 缓存上限（按 UUID 先进先出淘汰）
+_MAX_EXTRA_CACHE = 4096
 # Entity Teleport 自该版本起末尾无 onGround（1.21.2 精简）
 VERSION_TELEPORT_NO_FLAGS_MIN = 768
 
@@ -63,6 +65,10 @@ _VILLAGER_TYPE = "minecraft:villager"
 VERSION_VILLAGER_DATA_MIN = 477
 # 1.20.5（3837）起物品改用 count/components，交易条目跟着变
 VERSION_ITEM_COMPONENTS_MIN = 3837
+# 26.1（4763）起村民多一个 VillagerDataFinalized 布尔（原版读盘时补写）
+VERSION_VILLAGER_DATA_FINALIZED_MIN = 4763
+# 原版 VillagerData.NEXT_LEVEL_XP_THRESHOLDS：各等级的最低累计经验
+_VILLAGER_MIN_XP = (0, 10, 70, 150, 250)
 
 # 装备槽 -> Anvil 键（HandItems=[主手,副手], ArmorItems=[靴,腿,胸,头]）
 _EQUIPMENT_SLOTS = {0: "hand", 1: "offhand", 2: "feet", 3: "legs", 4: "chest", 5: "head"}
@@ -107,6 +113,18 @@ class EntityTracker:
         # 当前维度属于「本会话」：代理支持多客户端并发，不能用进程级全局，
         # 否则一个会话切维度会把另一个会话的实体写进错误目录
         self.dimension: str = "minecraft:overworld"
+        # uuid -> extra 副本。实体离开视野（Destroy）后再 Spawn 回来时，
+        # 装备/交易/村民数据不能丢——否则村民交易要等玩家重新打开界面才补得回来。
+        self._extra_by_uuid: dict[bytes, dict[str, Any]] = {}
+
+    def _stash_extra(self, record: EntityRecord) -> None:
+        """把记录里的 extra 按 UUID 存起来（有上限，先进先出淘汰）。"""
+        if not record.extra:
+            return
+        self._extra_by_uuid.pop(record.uuid_bytes, None)
+        while len(self._extra_by_uuid) >= _MAX_EXTRA_CACHE:
+            self._extra_by_uuid.pop(next(iter(self._extra_by_uuid)), None)
+        self._extra_by_uuid[record.uuid_bytes] = dict(record.extra)
 
     def set_dimension(self, name: str) -> None:
         """维度切换（由 protocol 侧在 Join Game / Respawn 时调用）"""
@@ -206,7 +224,11 @@ class EntityTracker:
             if not (0 < count <= 4096):
                 return False
             for _ in range(count):
-                self._entities.pop(buf.read_varint(), None)
+                eid = buf.read_varint()
+                entry = self._entities.pop(eid, None)
+                if entry is not None:
+                    # 实体离开视野：extra 留一份，重新 Spawn 时恢复
+                    self._stash_extra(entry[1])
             return buf.at_end()
         except Exception:
             return False
@@ -536,6 +558,11 @@ class EntityTracker:
                             int(villager.get("villagerProfession", 0) or 0),
                             int(villager.get("level", 0) or 0),
                         )
+                        logger.debug(
+                            f"村民数据: eid={value.get('entityId')} 类型="
+                            f"{villager.get('villagerType')} 职业="
+                            f"{villager.get('villagerProfession')} 等级="
+                            f"{villager.get('level')}")
             return True
         except Exception:
             return False
@@ -558,8 +585,14 @@ class EntityTracker:
                     return True
         return False
 
-    def on_trade_list(self, entity_id: int, trades: list[dict[str, Any]]) -> bool:
-        """Trade List：把村民交易挂到对应实体上（导出后写 Offers）"""
+    def on_trade_list(self, entity_id: int, trades: list[dict[str, Any]],
+                      villager_level: int | None = None,
+                      experience: int | None = None) -> bool:
+        """Trade List：把村民交易挂到对应实体上（导出后写 Offers）。
+
+        `villager_level` / `experience` 是服务器在交易界面里给出的当前等级
+        与累计经验——比 `villager_data` 元数据更新，导出时与元数据等级取大值。
+        """
         entry = self._entities.get(int(entity_id))
         if entry is None:
             return False
@@ -567,6 +600,10 @@ class EntityTracker:
             return False
         _dimension, record = entry
         record.extra["offers"] = list(trades)
+        if villager_level is not None:
+            record.extra["trade_level"] = int(villager_level)
+        if experience is not None:
+            record.extra["villager_xp"] = int(experience)
         return True
 
     def on_spawn_mob_legacy(self, payload: bytes,
@@ -732,10 +769,20 @@ class EntityTracker:
             type_name = "minecraft:" + type_name
         if len(self._entities) >= MAX_ENTITIES and eid not in self._entities:
             oldest = next(iter(self._entities))
-            self._entities.pop(oldest, None)
+            previous = self._entities.pop(oldest, None)
+            if previous is not None:
+                self._stash_extra(previous[1])
         dim = dimension if dimension is not None else self.dimension
-        self._entities[eid] = (dim, EntityRecord(
-            type_name, uid, x, y, z, yaw, pitch, motion, object_data))
+        # 同 eid 被新记录覆盖：先把旧记录的 extra 存起来
+        previous = self._entities.pop(eid, None)
+        if previous is not None:
+            self._stash_extra(previous[1])
+        record = EntityRecord(
+            type_name, uid, x, y, z, yaw, pitch, motion, object_data)
+        cached = self._extra_by_uuid.pop(uid, None)
+        if cached:
+            record.extra.update(cached)
+        self._entities[eid] = (dim, record)
 
     # ------------------------------------------------------------------ 落盘
     async def flush(self, world_dir: str, data_version: int,
@@ -910,16 +957,35 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
     villager = rec.extra.get("villager_data")
     profession_name = None
     if isinstance(villager, tuple) and len(villager) == 3:
-        type_id, profession_id, level = villager
+        type_id, profession_id, meta_level = villager
         if 0 <= profession_id < len(_VILLAGER_PROFESSIONS):
             profession_name = _VILLAGER_PROFESSIONS[profession_id]
             type_name = (_VILLAGER_TYPES[type_id]
                          if 0 <= type_id < len(_VILLAGER_TYPES) else "plains")
+            # 等级有两个来源：元数据（最后看到的）和 Trade List（打开交易界面时
+            # 服务器给的）。同一位村民只升不降，取大值。
+            trade_level = rec.extra.get("trade_level")
+            level = max(1, min(5, max(
+                int(meta_level), int(trade_level or 0))))
             entry["VillagerData"] = nbt.compound({
                 "type": nbt.String(f"minecraft:{type_name}"),
                 "profession": nbt.String(f"minecraft:{profession_name}"),
-                "level": nbt.Int(max(1, min(5, level))),
+                "level": nbt.Int(level),
             })
+            # 经验：Trade List 里的 experience 是累计总经验；没看到交易界面时
+            # 按等级下限重建（与原版 VillagerRebuildLevelAndXpFix 的做法一致）。
+            xp = rec.extra.get("villager_xp")
+            xp_source = "交易界面"
+            if not isinstance(xp, int):
+                xp = _VILLAGER_MIN_XP[level - 1]
+                xp_source = "等级下限"
+            entry["Xp"] = nbt.Int(max(0, xp))
+            if data_version >= VERSION_VILLAGER_DATA_FINALIZED_MIN:
+                entry["VillagerDataFinalized"] = nbt.Byte(1)
+            logger.debug(
+                f"写村民: 职业={profession_name} "
+                f"等级={level}(元数据 {meta_level}/交易 {trade_level}) "
+                f"Xp={xp}({xp_source}) offers={len(rec.extra.get('offers') or [])}")
         else:
             logger.debug(
                 f"村民职业 id {profession_id} 超出内置表，已跳过 VillagerData")

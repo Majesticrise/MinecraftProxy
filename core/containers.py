@@ -103,12 +103,28 @@ def _parse_window_items_evaluated(payload, item_names, evaluator) -> WindowConte
         return None
 
 
+@dataclass
+class TradeList:
+    """一次 Trade List（村民交易）的解析结果。
+
+    除交易条目外还带出窗口里的等级/经验——它们与 `villager_data` 元数据
+    是同一位村民的两个来源，打开交易界面时以 Trade List 为准（更新更近）。
+    """
+
+    window_id: int
+    trades: list[dict[str, Any]]
+    villager_level: int = 0
+    experience: int = 0
+    is_regular_villager: bool = True
+    can_restock: bool = True
+
+
 def parse_trade_list(
     payload: bytes,
     item_names: dict[int, str],
     evaluator: Any = None,
-) -> tuple[int, list[dict[str, Any]]] | None:
-    """解析 Trade List（村民交易），返回 (window_id, trades)。
+) -> TradeList | None:
+    """解析 Trade List（村民交易）。
 
     没有求值器时返回 None——交易条目的组件匹配结构（`ExactComponentMatcher`）
     靠猜必然错位，宁可放弃也不产生半截数据。
@@ -169,7 +185,14 @@ def parse_trade_list(
                 "special_price": int(raw.get("specialPrice", 0) or 0),
                 "demand": int(raw.get("demand", 0) or 0),
             })
-        return window_id, trades
+        return TradeList(
+            window_id=window_id,
+            trades=trades,
+            villager_level=int(value.get("villagerLevel", 0) or 0),
+            experience=int(value.get("experience", 0) or 0),
+            is_regular_villager=bool(value.get("isRegularVillager", True)),
+            can_restock=bool(value.get("canRestock", True)),
+        )
     except Exception:
         return None
 

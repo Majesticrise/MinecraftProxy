@@ -1171,13 +1171,17 @@ class ProtocolParser:
             payload, self._items_table(), evaluator=self._proto_evaluator)
         if parsed is None:
             return
-        window_id, trades = parsed
-        entity_id = self._window_entity.get(window_id)
+        entity_id = self._window_entity.get(parsed.window_id)
         if entity_id is None:
             return
         try:
-            self.entity_tracker.on_trade_list(entity_id, trades)
-            logger.debug(f"村民交易: 实体 {entity_id} 共 {len(trades)} 条")
+            self.entity_tracker.on_trade_list(
+                entity_id, parsed.trades,
+                villager_level=parsed.villager_level,
+                experience=parsed.experience)
+            logger.debug(
+                f"村民交易: 实体 {entity_id} 共 {len(parsed.trades)} 条"
+                f"，等级 {parsed.villager_level}，经验 {parsed.experience}")
         except Exception:
             logger.debug("村民交易挂载失败", exc_info=True)
 
