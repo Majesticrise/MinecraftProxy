@@ -72,6 +72,13 @@ _VILLAGER_MIN_XP = (0, 10, 70, 150, 250)
 
 # 装备槽 -> Anvil 键（HandItems=[主手,副手], ArmorItems=[靴,腿,胸,头]）
 _EQUIPMENT_SLOTS = {0: "hand", 1: "offhand", 2: "feet", 3: "legs", 4: "chest", 5: "head"}
+# 1.21.5（4325）起 HandItems/ArmorItems 被移除，合并进 equipment 复合
+VERSION_EQUIPMENT_MAP_MIN = 4325
+# 内部槽键 -> equipment 复合里的键名
+_EQUIPMENT_MAP_KEYS = (
+    ("hand", "mainhand"), ("offhand", "offhand"),
+    ("feet", "feet"), ("legs", "legs"), ("chest", "chest"), ("head", "head"),
+)
 
 # 相对移动包的位移单位：i16 / 4096 格（1/4096 方块）
 _DELTA_SCALE = 4096.0
@@ -1021,15 +1028,27 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
     # ---- 附加信息（装备 / 血量 / 展示框内容 / 掉落物）----
     equipment = rec.extra.get("equipment")
     if equipment:
-        empty = nbt.compound({})
-        entry["HandItems"] = nbt.List(nbt.TAG_COMPOUND, [
-            _item_nbt(equipment.get("hand"), data_version) if equipment.get("hand") else empty,
-            _item_nbt(equipment.get("offhand"), data_version) if equipment.get("offhand") else empty,
-        ])
-        entry["ArmorItems"] = nbt.List(nbt.TAG_COMPOUND, [
-            _item_nbt(equipment.get(key), data_version) if equipment.get(key) else empty
-            for key in ("feet", "legs", "chest", "head")
-        ])
+        if data_version >= VERSION_EQUIPMENT_MAP_MIN:
+            # 1.21.5+：HandItems/ArmorItems 已移除，装备统一写进 equipment 复合
+            slots: dict[str, Any] = {}
+            for key, slot_name in _EQUIPMENT_MAP_KEYS:
+                item = equipment.get(key)
+                if item:
+                    disk = _item_nbt(item, data_version)
+                    if disk:
+                        slots[slot_name] = disk
+            if slots:
+                entry["equipment"] = nbt.compound(slots)
+        else:
+            empty = nbt.compound({})
+            entry["HandItems"] = nbt.List(nbt.TAG_COMPOUND, [
+                _item_nbt(equipment.get("hand"), data_version) if equipment.get("hand") else empty,
+                _item_nbt(equipment.get("offhand"), data_version) if equipment.get("offhand") else empty,
+            ])
+            entry["ArmorItems"] = nbt.List(nbt.TAG_COMPOUND, [
+                _item_nbt(equipment.get(key), data_version) if equipment.get(key) else empty
+                for key in ("feet", "legs", "chest", "head")
+            ])
     health = rec.extra.get("health")
     if isinstance(health, float):
         entry["Health"] = nbt.Float(health)

@@ -21,6 +21,8 @@ from . import nbt
 
 # 1.20.5（3837）起物品磁盘格式改为 count + components
 VERSION_ITEM_COMPONENTS_MIN = 3837
+# 1.21.5（4325）起附魔组件从 {levels: {...}} 变成扁平映射（ItemEnchantments.CODEC）
+VERSION_ENCHANTMENTS_FLAT_MIN = 4325
 
 # 线上组件类型 -> 磁盘组件名（只列形状一一对应、且各版本稳定的）
 _SIMPLE_COMPONENTS = {
@@ -150,6 +152,12 @@ def to_disk_item(item: Any, data_version: int) -> dict[str, Any] | None:
             merged.update(components)
         if isinstance(tag, dict) and tag:
             merged.setdefault("minecraft:custom_data", nbt.compound(tag))
+        if data_version >= VERSION_ENCHANTMENTS_FLAT_MIN:
+            # 1.21.5+：附魔组件是扁平映射 {名字: 等级}，不再包一层 levels
+            for key in ("minecraft:enchantments", "minecraft:stored_enchantments"):
+                value = merged.get(key)
+                if isinstance(value, dict) and isinstance(value.get("levels"), dict):
+                    merged[key] = value["levels"]
         if merged:
             entry["components"] = nbt.compound(merged)
     else:

@@ -357,6 +357,11 @@ class ProtocolParser:
         self.entity_tracker = EntityTracker()
         # 玩家最后位置（clientbound 同步包 + serverbound 移动包共同维护）
         self.player_pos: tuple[float, float, float] | None = None
+        # 玩家背包 / 末影箱（playerdata/<uuid>.dat）
+        from .player_data import PlayerData
+        self.player_data = PlayerData()
+        # 玩家视角（yaw, pitch）：serverbound 移动包 / 同步包顺带读到
+        self.player_rotation: tuple[float, float] | None = None
         # 容器坐标关联：最近的右键/开箱候选 -> Open Screen 分配的窗口
         self._container_candidate: tuple[int, int, int] | None = None
         self._window_pos: dict[int, tuple[int, int, int]] = {}
@@ -656,6 +661,9 @@ class ProtocolParser:
             # VarInt 36 = 字符串长度（字符串 UUID 时代，≤ 1.15.2）
             uuid_str = buf.read_string(64) if buf.peek_ubyte() == 36 else buf.read_uuid()
             username = buf.read_string(16)
+            # 玩家数据（背包/末影箱）落盘时要用到 UUID 与名字
+            self.player_data.uuid = uuid_str
+            self.player_data.name = username
             prop_count = 0
             if buf.remaining > 0:
                 prop_count = buf.read_varint()
@@ -1125,11 +1133,33 @@ class ProtocolParser:
 
     _on_block_place = _on_use_item_on   # 精确表里 1.21.x 的名字
 
+    def _open_window_title(self, payload: bytes) -> Any:
+        """Open Window 的标题（文本组件）；没有求值器或解析失败返回 None"""
+        evaluator = self._proto_evaluator
+        if evaluator is None or not evaluator.has_type("packet_open_window"):
+            return None
+        try:
+            buf = PacketBuffer(payload)
+            value = evaluator.read_by_name(buf, "packet_open_window")
+            if isinstance(value, dict):
+                return value.get("windowTitle")
+        except Exception:
+            return None
+        return None
+
     def _on_open_window(self, payload: bytes) -> None:
         """Open Screen / Open Window：把最近的候选坐标/实体绑定到该窗口 id"""
         try:
             buf = PacketBuffer(payload)
             window_id = buf.read_varint()  # UByte 与 VarInt 单字节编码等价
+            from .player_data import is_ender_chest_title
+            if is_ender_chest_title(self._open_window_title(payload)):
+                # 末影箱没有方块实体：内容归玩家数据的 EnderItems，
+                # 绝不能按坐标写进方块实体（原版末影箱方块不带 Items）
+                self.player_data.ender_window = window_id
+                self._window_pos.pop(window_id, None)
+                self._container_candidate = None
+                return
             if self._container_candidate is not None:
                 self._window_pos[window_id] = self._container_candidate
                 self._container_candidate = None
@@ -1232,6 +1262,18 @@ class ProtocolParser:
             evaluator=self._proto_evaluator)
         if content is None:
             return
+        if content.window_id == 0:
+            # 玩家物品栏（窗口 0）：槽位是菜单下标，换算成 Inventory 下标
+            from .player_data import menu_slot_to_inventory
+            for item in content.items:
+                slot = menu_slot_to_inventory(int(item.get("Slot", -1)))
+                if slot is not None:
+                    self.player_data.on_inventory_slot(slot, item)
+            return
+        if content.window_id == self.player_data.ender_window:
+            for item in content.items:
+                self.player_data.on_ender_slot(int(item.get("Slot", -1)), item)
+            return
         pos = self._window_pos.get(content.window_id)
         if pos is None:
             return
@@ -1254,9 +1296,19 @@ class ProtocolParser:
         if parsed is None:
             return
         window_id, slot_index, item = parsed
+        if window_id == 0:
+            # 玩家物品栏的增量更新：槽位是菜单下标
+            from .player_data import menu_slot_to_inventory
+            slot = menu_slot_to_inventory(slot_index)
+            if slot is not None:
+                self.player_data.on_inventory_slot(slot, item)
+            return
+        if window_id == self.player_data.ender_window:
+            self.player_data.on_ender_slot(slot_index, item)
+            return
         session = self._window_sessions.get(window_id)
         if session is None:
-            return          # 玩家物品栏（window 0）等：不是容器，忽略
+            return          # 其它非容器窗口：忽略
         items: list[dict[str, Any]] = session["items"]
         if item:
             item["Slot"] = nbt.Byte(slot_index)
@@ -1271,6 +1323,25 @@ class ProtocolParser:
         # 增量直接合并（幂等写；拖动物品会产生一小批 Set Slot，量级可接受）
         self._emit_container_items(window_id)
 
+    def _on_set_player_inventory(self, payload: bytes) -> None:
+        """Set Player Inventory（1.21.2+）：slotId 就是 Inventory 下标"""
+        evaluator = self._proto_evaluator
+        if evaluator is None or not evaluator.has_type("packet_set_player_inventory"):
+            return
+        try:
+            buf = PacketBuffer(payload)
+            value = evaluator.read_by_name(buf, "packet_set_player_inventory")
+            if not buf.at_end() or not isinstance(value, dict):
+                return
+            from .protocol_json import slot_to_item
+            item = slot_to_item(value.get("contents"), self._items_table())
+            if item is None:
+                return
+            self.player_data.on_inventory_slot(
+                int(value.get("slotId", -1)), item)
+        except Exception:
+            logger.debug("Set Player Inventory 解析失败", exc_info=True)
+
     def _on_close_window(self, payload: bytes) -> None:
         """Close Window（双向）：落盘最终内容并清理会话"""
         try:
@@ -1282,6 +1353,8 @@ class ProtocolParser:
             self._emit_container_items(window_id)
             self._window_sessions.pop(window_id, None)
             self._window_pos.pop(window_id, None)
+        if window_id == self.player_data.ender_window:
+            self.player_data.ender_window = None
         self._window_entity.pop(window_id, None)
 
     def _on_map(self, payload: bytes) -> None:
@@ -1491,6 +1564,12 @@ class ProtocolParser:
         try:
             buf = PacketBuffer(payload)
             self.player_pos = (buf.read_double(), buf.read_double(), buf.read_double())
+            # Position Look 类包在坐标后还有 yaw/pitch（两个 float）
+            if buf.remaining >= 8:
+                yaw = buf.read_float()
+                pitch = buf.read_float()
+                if math.isfinite(yaw) and math.isfinite(pitch):
+                    self.player_rotation = (yaw, pitch)
         except Exception:
             pass
 
@@ -1519,6 +1598,14 @@ class ProtocolParser:
                 pos = (buf.read_double(), buf.read_double(), buf.read_double())
             if self._plausible_position(pos):
                 self.player_pos = pos
+                try:
+                    if buf.remaining >= 8:
+                        yaw = buf.read_float()
+                        pitch = buf.read_float()
+                        if math.isfinite(yaw) and math.isfinite(pitch):
+                            self.player_rotation = (yaw, pitch)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1559,14 +1646,35 @@ class ProtocolParser:
                 math.floor(self.player_pos[0]),
                 math.floor(self.player_pos[1]),
                 math.floor(self.player_pos[2]))
+        # 玩家背包 / 末影箱 -> playerdata/<uuid>.dat（26.1+ 在 players/data/）
+        from .player_data import VERSION_PLAYER_DATA_DIR_MIN
+        self.player_data.dimension = self.dimension_name
+        self.player_data.position = self.player_pos
+        self.player_data.rotation = self.player_rotation
+        if self.player_data.has_data and self.player_data.uuid:
+            try:
+                self.player_data.write(world_dir, self.data_version)
+            except Exception as exc:
+                logger.error(f"玩家数据写盘失败: {exc}")
+
         if extractor is not None:
             # 时间/天气/难度/游戏模式 -> level.dat
-            extractor.world_state = {
+            world_state: dict[str, Any] = {
                 "time_of_day": self.time_of_day,
                 "day_time_frozen": self.day_time_frozen,
                 "game_mode": self.game_mode,
                 "difficulty": self.difficulty,
             }
+            # 单机玩家：≤26.0 写 level.dat 的 Player（优先于 playerdata 文件）；
+            # 26.1+ 改成 singleplayer_uuid，指向 players/data/<uuid>.dat
+            if self.player_data.has_data and self.player_data.uuid:
+                if self.data_version >= VERSION_PLAYER_DATA_DIR_MIN:
+                    world_state["singleplayer_uuid"] = self.player_data.uuid
+                else:
+                    player_nbt = self.player_data.build_nbt(self.data_version)
+                    player_nbt.pop("DataVersion", None)
+                    world_state["player"] = player_nbt
+            extractor.world_state = world_state
 
         # 模组方块 / 注册表未收录 ID 汇总告警（只在会话结束时提示一次，避免刷屏）
         try:

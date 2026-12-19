@@ -717,9 +717,12 @@ def test_item_disk_shapes():
         "components": {"minecraft:damage": nbt.Int(5)},
     }}
     entry = _entity_nbt(rec, 5023)
-    hand = entry["HandItems"][0]
+    hand = entry["equipment"]["mainhand"]
     check(int(hand["count"]) == 1 and "Count" not in hand, "装备 1.20.5+ 形状")
     check("minecraft:damage" in hand["components"], "装备组件保留")
+    check("HandItems" not in entry, "1.21.5+ 不再写 HandItems")
+    mid = _entity_nbt(rec, 3955)              # 1.21.1：仍是 HandItems
+    check(int(mid["HandItems"][0]["count"]) == 1, "1.21.1 写 HandItems")
     legacy = _entity_nbt(rec, 3700)
     check(int(legacy["HandItems"][0]["Count"]) == 1, "旧版本装备仍是 Count")
 
@@ -736,6 +739,69 @@ def test_item_disk_shapes():
     old = {"Items": [{"id": nbt.String("minecraft:stone"), "Count": nbt.Byte(2)}]}
     _convert_block_entity_items(old, 3700)
     check("Count" in old["Items"][0], "旧版本不改")
+
+
+def test_player_data():
+    """玩家背包 / 末影箱：槽位换算 + playerdata 落盘形状"""
+    import tempfile
+
+    from core.player_data import (
+        PlayerData,
+        is_ender_chest_title,
+        menu_slot_to_inventory,
+    )
+
+    check(menu_slot_to_inventory(5) == 39, "菜单槽 5 -> 头盔")
+    check(menu_slot_to_inventory(8) == 36, "菜单槽 8 -> 靴子")
+    check(menu_slot_to_inventory(9) == 9, "主背包不变")
+    check(menu_slot_to_inventory(36) == 0, "快捷栏 36 -> 0")
+    check(menu_slot_to_inventory(45) == 40, "副手 45 -> 40")
+    check(menu_slot_to_inventory(1) is None, "合成槽不映射")
+    check(is_ender_chest_title({"translate": "container.enderchest"}),
+          "末影箱标题")
+    check(not is_ender_chest_title({"text": "Chest"}), "普通箱子标题")
+
+    player = PlayerData()
+    player.uuid = "00112233-4455-6677-8899-aabbccddeeff"
+    player.position = (1.0, 64.0, 2.0)
+    player.rotation = (90.0, 0.0)
+    player.on_inventory_slot(0, {"id": nbt.String("minecraft:stone"),
+                                 "Count": nbt.Byte(3)})
+    player.on_inventory_slot(39, {"id": nbt.String("minecraft:diamond_helmet"),
+                                  "Count": nbt.Byte(1)})
+    player.on_ender_slot(0, {"id": nbt.String("minecraft:diamond"),
+                             "Count": nbt.Byte(5)})
+
+    root = player.build_nbt(5023)
+    check(int(root["DataVersion"]) == 5023, "DataVersion")
+    check(len(root["UUID"]) == 4, "UUID 4 个 int")
+    inv = root["Inventory"]
+    check(len(inv) == 1 and int(inv[0]["Slot"]) == 0
+          and int(inv[0]["count"]) == 3, "1.21.5+ Inventory 用 count")
+    check("equipment" in root and "head" in root["equipment"],
+          "1.21.5+ 盔甲写 equipment")
+    ender = root["EnderItems"]
+    check(len(ender) == 1 and int(ender[0]["Slot"]) == 0, "EnderItems")
+
+    legacy = player.build_nbt(3955)
+    slots = sorted(int(e["Slot"]) for e in legacy["Inventory"])
+    check(slots == [0, 103], "1.21.1 盔甲在 Inventory 的 100-103")
+    check("equipment" not in legacy, "旧版本无 equipment")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        check(player.write(tmp, 3955), "写 playerdata")
+        check((Path(tmp) / "playerdata" / f"{player.uuid}.dat").exists(),
+              "1.21.11 路径 playerdata/")
+        check(player.write(tmp, 4903), "写 26.x 玩家数据")
+        check((Path(tmp) / "players" / "data" / f"{player.uuid}.dat").exists(),
+              "26.1+ 路径 players/data/")
+
+    from core.level_dat import build_level_dat
+    raw = build_level_dat(data_version=4903,
+                          singleplayer_uuid=player.uuid)
+    check(b"singleplayer_uuid" in raw, "level.dat 写 singleplayer_uuid")
+    raw2 = build_level_dat(data_version=3955, player={"Health": nbt.Float(20)})
+    check(b"Player" in raw2, "level.dat 写 Player 复合")
 
 
 def test_health_fallback():
@@ -830,6 +896,7 @@ def main() -> int:
     test_entity_extra_cache()
     test_item_components()
     test_item_disk_shapes()
+    test_player_data()
     test_health_fallback()
     test_uuid_high_bit()
     test_position_and_spawn()

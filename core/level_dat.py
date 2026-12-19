@@ -142,6 +142,8 @@ def build_level_dat(
     day_time_frozen: bool = False,
     game_mode: int | None = None,
     difficulty: int | None = None,
+    player: dict[str, Any] | None = None,
+    singleplayer_uuid: str | None = None,
 ) -> bytes:
     """
     构建 level.dat 的字节内容（未压缩）。
@@ -210,6 +212,15 @@ def build_level_dat(
         # `key missing: DragonFight`（PCL/C2ME 的完整性检查读顶层键）。
         "DragonFight": _default_dragon_fight(),
     })
+    # 单机玩家：≤26.0 是 level.dat 里的 Player 复合（优先于 playerdata 文件）；
+    # 26.1+ 改成 singleplayer_uuid，指向 players/data/<uuid>.dat
+    if player:
+        data["Player"] = nbt.compound(player)
+    if singleplayer_uuid:
+        from .player_data import uuid_ints
+        ints = uuid_ints(singleplayer_uuid)
+        if ints:
+            data["singleplayer_uuid"] = nbt.IntArray(ints)
 
     return nbt.build_root({"Data": data}, "")
 
@@ -224,6 +235,8 @@ def write_level_dat(
     day_time_frozen: bool = False,
     game_mode: int | None = None,
     difficulty: int | None = None,
+    player: dict[str, Any] | None = None,
+    singleplayer_uuid: str | None = None,
 ) -> bool:
     """
     把 level.dat 写入世界目录（gzip 压缩，与官方一致）。
@@ -243,6 +256,7 @@ def write_level_dat(
             spawn_x=spawn_x, spawn_y=spawn_y, spawn_z=spawn_z,
             time_of_day=time_of_day, day_time_frozen=day_time_frozen,
             game_mode=game_mode, difficulty=difficulty,
+            player=player, singleplayer_uuid=singleplayer_uuid,
         )
         with gzip.open(path, "wb") as fh:
             fh.write(raw)
@@ -281,6 +295,8 @@ def ensure_world_metadata(
     day_time_frozen: bool = False,
     game_mode: int | None = None,
     difficulty: int | None = None,
+    player: dict[str, Any] | None = None,
+    singleplayer_uuid: str | None = None,
 ) -> None:
     """确保世界目录具备 level.dat / session.lock 等最小元数据"""
     Path(world_dir).mkdir(parents=True, exist_ok=True)
@@ -289,5 +305,6 @@ def ensure_world_metadata(
         spawn=spawn, time_of_day=time_of_day,
         day_time_frozen=day_time_frozen,
         game_mode=game_mode, difficulty=difficulty,
+        player=player, singleplayer_uuid=singleplayer_uuid,
     )
     write_session_lock(world_dir)

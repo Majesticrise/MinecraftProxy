@@ -16,7 +16,8 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **容器内容** | **打开过的**箱子/木桶/潜影盒/熔炉等，内容直接写进导出世界的方块实体；含 `Set Slot` 增量更新（拿取/放入也同步）与**双箱 27+27 拆分**（1.13+ 按方块属性精确判定左右半格；协议限制：服务器只在你打开时才下发内容）；内容**跨会话累积**（`containers.json`），下次会话重发同一区块不会把箱子变空 |
 | **物品组件（1.20.5+）** | 按该版本 protocol.json 的类型树精确解析（含全部 50+ 种组件）；白名单组件（耐久/名称/lore/附魔/自定义数据等）转成磁盘 `components` 落盘，物品按 `DataVersion` 写 `count`+`components` 或 `Count`+`tag` |
 | **地图画** | `Map Data` 包累积 128×128 色板，导出为 `data/map_<id>.dat`（用 `/give @s filled_map[minecraft:map_id=<id>]` 取出查看） |
-| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容与朝向 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；**掉落物带 `Item`、命名生物带 `CustomName`、`Invisible`/`Glowing`/`Silent`/`NoGravity` 按元数据还原、生物带 `PersistenceRequired`（导出后不会自然消失）、血量缺元数据时用属性包的 `max_health` 兜底**，同一世界多次会话按 UUID 合并累积；**村民带 `VillagerData`（职业/类型/等级）与交易 `Offers`（右键过的村民才拿得到）**；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
+| **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（1.21.5+ 写 `equipment` 复合，更早是 `HandItems`/`ArmorItems`）+ 生物血量 + 展示框内容与朝向 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；**掉落物带 `Item`、命名生物带 `CustomName`、`Invisible`/`Glowing`/`Silent`/`NoGravity` 按元数据还原、生物带 `PersistenceRequired`（导出后不会自然消失）、血量缺元数据时用属性包的 `max_health` 兜底**，同一世界多次会话按 UUID 合并累积；**村民带 `VillagerData`（职业/类型/等级）与交易 `Offers`（右键过的村民才拿得到）**；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
+| **玩家背包 / 末影箱** | 捕获 `Set Player Inventory`（1.21.2+）与 window 0 的 `Set Slot`/`Window Items`，末影箱按 `Open Window` 标题识别；会话结束写 `playerdata/<uuid>.dat`（26.1+ 是 `players/data/<uuid>.dat`），含 `Inventory`/`EnderItems`/`Pos`/`Rotation`/`Dimension`，单机再写 `level.dat` 的 `Data.Player`（26.1+ 写 `singleplayer_uuid`） |
 | **旧版内容还原** | 1.8–1.12.2 的数字物品 id（箱子/熔炉/展示框物品、潜影盒内嵌物品）与方块 metadata（朝向 / 开关 / 轴 / 等级 / 半格 / 双台阶 / 铁轨形状 / 按钮拉杆朝向 / 告示牌旋转等）在导出时还原为现代资源名与 `Properties`，门的上半朝向按相邻半块补齐；否则旧版世界里的楼梯、门、床、作物会全部退化为默认状态 |
 | **一键自检** | `python main.py --doctor`：Python / 数据表 / 端口 / JDK / agent 逐项检查，问题截图即可求助 |
 | **动态世界高度** | 主世界 24 节 / 下界末地 16 节 / 模组可更多，自动适配 |
@@ -574,7 +575,7 @@ ruff check .
   `max_health` 落盘，不再一律是 1 HP；两者都没有才按原版缺省值（1 HP）。
   不写 `Attributes` 列表——属性名在 1.21.2 改过（`generic.max_health` →
   `max_health`），写错会让整个实体解析失败，而这里只需要一个数。
-- **实体与物品保真度：已审计但本轮未做的缺口（附理由）**
+- **实体与物品保真度：已做的捕获与仍存在的缺口（附理由）**
   - **1.20.5+ 物品组件：白名单迁移**：`damage` / `max_damage` / `unbreakable` /
     `custom_name` / `item_name` / `lore` / `rarity` / `repair_cost` /
     `custom_data`，以及 `enchantments` / `stored_enchantments`（附魔名来自配置阶段
@@ -597,9 +598,17 @@ ruff check .
     `--debug` 日志里的「元数据等级 / 交易等级」两个数。
     实体离开视野（`Destroy Entities`）后其 `extra`（交易、装备、村民数据）按
     UUID 暂存，重新出现时恢复，不用再开一次交易界面。
-  - **玩家背包 / 末影箱不捕获**：要接 `Set Player Inventory` 与 `Set Slot(window=0)`，
-    还要写 `playerdata/<uuid>.dat`（`Inventory`/`EnderItems`/`Pos`/`Health`），
-    工作量约等于半个新模块。
+  - **玩家背包 / 末影箱**：`Set Player Inventory`（1.21.2+，`slotId` 就是 Inventory
+    下标）与 `Set Slot` / `Window Items` 的 window 0（更早版本，菜单下标换算成
+    Inventory 下标）都会捕获；末影箱靠 `Open Window` 的标题 `container.enderchest`
+    识别，内容走同一套窗口包。会话结束写 `playerdata/<uuid>.dat`
+    （26.1+ 是 `players/data/<uuid>.dat`）：`Inventory`（0-35）、`EnderItems`（0-26）、
+    `Pos`/`Rotation`/`Dimension`；1.21.5+ 的盔甲/副手写 `equipment`，更早写进
+    `Inventory` 的 100-103 / -106。≤26.0 同时把玩家写进 `level.dat` 的 `Data.Player`
+    （单机优先用它），26.1+ 写 `singleplayer_uuid` 指向那个文件。
+    服务器只在下发槽位变化时才有数据，**没动过的槽位不会被补发**；
+    玩家 UUID 取自 Login Success，离线服 UUID 与单机本地玩家不同时文件名对不上，
+    但 ≤26.0 的 `Data.Player` 不受影响。
   - **载具/乘客/拴绳丢失**：`Set Passengers` 与 `Attach Entity` 未接，
     导出后船上的生物、拴着的动物会分离；需要 flush 时按 eid 关系重排实体。
   - **马/羊驼物品栏丢失**：`Open Horse Window` 未接（马鞍/马铠/箱子内容）。
