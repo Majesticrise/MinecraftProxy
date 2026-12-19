@@ -652,6 +652,92 @@ def test_entity_extra_cache():
     check(back.extra.get("villager_xp") == 70, "经验保留")
 
 
+def test_item_components():
+    """1.20.5+ 物品组件：白名单迁移 + 磁盘形状分流"""
+    from core.item_components import (
+        convert_components,
+        set_enchantment_names,
+        to_disk_item,
+    )
+    from core.protocol_json import slot_to_item
+
+    set_enchantment_names(["minecraft:sharpness", "minecraft:unbreaking"])
+    slot = {
+        "itemCount": 1,
+        "itemId": 2,
+        "components": [
+            {"type": "damage", "data": 5},
+            {"type": "max_damage", "data": 1561},
+            {"type": "repair_cost", "data": 3},
+            {"type": "rarity", "data": "rare"},
+            {"type": "custom_name", "data": {"text": nbt.String("我的剑")}},
+            {"type": "lore", "data": [{"text": nbt.String("第一行")}]},
+            {"type": "enchantments", "data": {"enchantments": [
+                {"id": 0, "level": 3}, {"id": 1, "level": 2}]}},
+            {"type": "unbreakable", "data": None},
+            {"type": "unknown_component", "data": 1},
+        ],
+    }
+    item = slot_to_item(slot, ITEM_NAMES)
+    check(item is not None and "components" in item, "组件暂存到内部结构")
+    comps = item["components"]
+    check(int(comps["minecraft:damage"]) == 5, "damage -> minecraft:damage")
+    check(int(comps["minecraft:max_damage"]) == 1561, "max_damage")
+    check(str(comps["minecraft:rarity"]) == "rare", "rarity")
+    check(str(comps["minecraft:custom_name"]["text"]) == "我的剑", "custom_name")
+    levels = comps["minecraft:enchantments"]["levels"]
+    check(int(levels["minecraft:sharpness"]) == 3, "附魔名来自注册表")
+    check(int(levels["minecraft:unbreaking"]) == 2, "第二附魔")
+    check("minecraft:unbreakable" in comps, "unbreakable")
+    check("unknown_component" not in comps, "未知组件丢弃")
+
+    disk = to_disk_item(item, 4903)
+    check(int(disk["count"]) == 1 and "Count" not in disk, "1.20.5+ 用 count")
+    check("minecraft:damage" in disk["components"], "组件随物品落盘")
+    legacy = to_disk_item(item, 3700)
+    check(int(legacy["Count"]) == 1 and "components" not in legacy,
+          "旧版本仍是 Count/tag")
+
+    # 没有附魔注册表：整个附魔组件放弃（不写错名字）
+    set_enchantment_names([])
+    empty = convert_components([{"type": "enchantments", "data": {
+        "enchantments": [{"id": 0, "level": 3}]}}])
+    check("minecraft:enchantments" not in empty, "无注册表时不写附魔")
+
+
+def test_item_disk_shapes():
+    """实体装备 / 方块实体容器物品按 DataVersion 写磁盘形状"""
+    from core.chunk_format import _convert_block_entity_items
+
+    uid = bytes.fromhex("00112233445566778899aabbccddeeff")
+    rec = EntityRecord("minecraft:zombie", uid, 0.0, 64.0, 0.0, 0.0, 0.0)
+    rec.extra["equipment"] = {"hand": {
+        "id": nbt.String("minecraft:diamond_sword"),
+        "Count": nbt.Byte(1),
+        "components": {"minecraft:damage": nbt.Int(5)},
+    }}
+    entry = _entity_nbt(rec, 5023)
+    hand = entry["HandItems"][0]
+    check(int(hand["count"]) == 1 and "Count" not in hand, "装备 1.20.5+ 形状")
+    check("minecraft:damage" in hand["components"], "装备组件保留")
+    legacy = _entity_nbt(rec, 3700)
+    check(int(legacy["HandItems"][0]["Count"]) == 1, "旧版本装备仍是 Count")
+
+    value = {"Items": [
+        {"id": nbt.String("minecraft:stone"), "Count": nbt.Byte(2)},
+        {"id": nbt.String("minecraft:dirt"), "count": nbt.Int(3)},
+    ]}
+    _convert_block_entity_items(value, 4903)
+    items = value["Items"]
+    check(int(items[0]["count"]) == 2 and "Count" not in items[0],
+          "内部物品转磁盘")
+    check(int(items[1]["count"]) == 3 and "components" not in items[1],
+          "磁盘物品不二次转换")
+    old = {"Items": [{"id": nbt.String("minecraft:stone"), "Count": nbt.Byte(2)}]}
+    _convert_block_entity_items(old, 3700)
+    check("Count" in old["Items"][0], "旧版本不改")
+
+
 def test_health_fallback():
     """属性包的 max_health 用作血量兜底，真实血量优先"""
     uid = bytes.fromhex("00112233445566778899aabbccddeeff")
@@ -742,6 +828,8 @@ def main() -> int:
     test_trade_list_parse()
     test_villager_level_xp()
     test_entity_extra_cache()
+    test_item_components()
+    test_item_disk_shapes()
     test_health_fallback()
     test_uuid_high_bit()
     test_position_and_spawn()

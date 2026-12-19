@@ -629,12 +629,17 @@ def slot_to_item(value: Any, item_names: dict[int, str]) -> dict[str, Any] | Non
         entry["tag"] = nbt.compound(nbt_value)
     components = value.get("components")
     if isinstance(components, list):
-        # 1.20.5+：custom_data 的内层复合暂存为 tag；
-        # 其余组件（名称/附魔等）磁盘格式与线上不同，暂不落盘（只保 id+数量）
+        # 1.20.5+：custom_data 的内层复合暂存为 tag（旧路径），
+        # 白名单里的组件（耐久/名称/lore/附魔…）转成磁盘形状暂存 components，
+        # 导出时再按 DataVersion 决定写 count/components 还是 Count/tag
         for component in components:
             if isinstance(component, dict) and component.get("type") == "custom_data":
                 data = component.get("data")
                 if isinstance(data, dict) and data:
                     entry["tag"] = nbt.compound(data)
                     break
+        from .item_components import convert_components
+        disk_components = convert_components(components)
+        if disk_components:
+            entry["components"] = nbt.compound(disk_components)
     return entry

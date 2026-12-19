@@ -1023,11 +1023,11 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
     if equipment:
         empty = nbt.compound({})
         entry["HandItems"] = nbt.List(nbt.TAG_COMPOUND, [
-            nbt.compound(equipment["hand"]) if equipment.get("hand") else empty,
-            nbt.compound(equipment["offhand"]) if equipment.get("offhand") else empty,
+            _item_nbt(equipment.get("hand"), data_version) if equipment.get("hand") else empty,
+            _item_nbt(equipment.get("offhand"), data_version) if equipment.get("offhand") else empty,
         ])
         entry["ArmorItems"] = nbt.List(nbt.TAG_COMPOUND, [
-            nbt.compound(equipment[key]) if equipment.get(key) else empty
+            _item_nbt(equipment.get(key), data_version) if equipment.get(key) else empty
             for key in ("feet", "legs", "chest", "head")
         ])
     health = rec.extra.get("health")
@@ -1042,10 +1042,14 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
             entry["Health"] = nbt.Float(max_health)
     frame_item = rec.extra.get("frame_item")
     if frame_item:
-        entry["Item"] = nbt.compound(frame_item)
+        disk = _item_nbt(frame_item, data_version)
+        if disk:
+            entry["Item"] = disk
     dropped_item = rec.extra.get("item")
     if dropped_item:
-        entry["Item"] = nbt.compound(dropped_item)
+        disk = _item_nbt(dropped_item, data_version)
+        if disk:
+            entry["Item"] = disk
     if rec.type_name == _FALLING_BLOCK_TYPE and block_registry is not None:
         # objectData 是方块状态 id；查不到就宁可不写（写错方块比空气更糟）
         try:
@@ -1071,31 +1075,15 @@ def _entity_nbt(rec: EntityRecord, data_version: int,
 
 def _trade_item(item: Any, data_version: int) -> dict[str, Any] | None:
     """把内部物品结构转成交易条目要的形状（1.20.5 前后不同）"""
-    if not isinstance(item, dict):
-        return None
-    item_id = item.get("id")
-    if item_id is None:
-        return None
-    try:
-        count = int(item.get("Count", 1))
-    except Exception:
-        count = 1
-    count = max(1, min(64, count))
-    tag = item.get("tag")
-    if data_version >= VERSION_ITEM_COMPONENTS_MIN:
-        entry: dict[str, Any] = {
-            "id": nbt.String(str(item_id)),
-            "count": nbt.Int(count),
-        }
-        if isinstance(tag, dict) and tag:
-            # 1.20.5+ 没有 tag 了；原版升级器也是把整块 tag 塞进 custom_data
-            entry["components"] = nbt.compound({
-                "minecraft:custom_data": nbt.compound(tag)})
-        return entry
-    entry = {"id": nbt.String(str(item_id)), "Count": nbt.Byte(count)}
-    if isinstance(tag, dict) and tag:
-        entry["tag"] = nbt.compound(tag)
-    return entry
+    from .item_components import to_disk_item
+    return to_disk_item(item, data_version)
+
+
+def _item_nbt(item: Any, data_version: int) -> dict[str, Any]:
+    """内部物品 -> 实体 NBT 里的物品复合（空复合表示空槽）"""
+    from .item_components import to_disk_item
+    disk = to_disk_item(item, data_version)
+    return nbt.compound(disk) if disk else nbt.compound({})
 
 
 def _frame_facing(yaw: float) -> int:

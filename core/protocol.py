@@ -936,21 +936,27 @@ class ProtocolParser:
             if count < 0 or count > 65536:
                 return
             is_biome = registry_id == "minecraft:worldgen/biome"
+            is_enchantment = registry_id == "minecraft:enchantment"
             biome_names: list[str] = []
-            if registry_id == "minecraft:dimension_type" or is_biome:
+            enchantment_names: list[str] = []
+            if (registry_id == "minecraft:dimension_type" or is_biome
+                    or is_enchantment):
                 for _ in range(count):
                     entry_name = buf.read_identifier()
-                    if buf.read_bool():
+                    has_data = buf.read_bool()
+                    value = None
+                    if has_data:
                         value, end = nbt.parse_anonymous_tag(buf.data, buf.offset)
                         buf.offset = end
-                        if registry_id == "minecraft:dimension_type":
+                    if registry_id == "minecraft:dimension_type":
+                        if has_data and value is not None:
                             self._apply_dimension_type(entry_name, value)
-                        else:
-                            # 生物群系注册表：**列表顺序即 ID**
-                            biome_names.append(entry_name)
                     elif is_biome:
-                        # 无 NBT 负载的条目同样占用一个 ID
+                        # 生物群系注册表：**列表顺序即 ID**
                         biome_names.append(entry_name)
+                    else:
+                        # 附魔注册表：线上组件里的附魔 id 就是这里的下标
+                        enchantment_names.append(entry_name)
             if is_biome and biome_names:
                 # 只在没有更完整的注册表时覆盖（同一次连接通常只发一次）
                 if self.biome_registry.count < len(biome_names):
@@ -959,6 +965,10 @@ class ProtocolParser:
                     f"生物群系注册表: {len(biome_names)} 项 "
                     f"[{self.biome_registry.source}]"
                 )
+            if enchantment_names:
+                from .item_components import set_enchantment_names
+                set_enchantment_names(enchantment_names)
+                logger.debug(f"附魔注册表: {len(enchantment_names)} 项")
             if self.debug:
                 logger.debug(f"Registry Data: {registry_id} ({count} 项)")
         except Exception as exc:
@@ -1202,8 +1212,14 @@ class ProtocolParser:
         self._opened_containers.add((int(x), int(y), int(z)))
         if self.on_container_items is not None:
             try:
+                from .item_components import to_disk_item
+                # 容器物品在进方块实体前就转成磁盘形状：1.20.5+ 是
+                # {id, count, components}，更早版本仍是 {id, Count, tag}
+                items = [to_disk_item(item, self.data_version)
+                         for item in (session.get("items") or [])]
                 result = self.on_container_items(
-                    self.dimension_name, x, y, z, list(session.get("items") or []))
+                    self.dimension_name, x, y, z,
+                    [item for item in items if item is not None])
                 if asyncio.iscoroutine(result):
                     self._track(result)
             except Exception:

@@ -2103,6 +2103,28 @@ def _pack_biomes_6bit(values: list[int]) -> nbt.LongArray:
     return nbt.LongArray([_to_signed_long(v & mask64) for v in longs])
 
 
+def _convert_block_entity_items(value: dict[str, Any], data_version: int) -> None:
+    """方块实体里的容器物品：内部形状（Count/tag）-> 磁盘形状。
+
+    区块包自带的方块实体物品已经是磁盘形状（1.20.5+ 用 count/components），
+    只有我们从窗口抓的才是内部形状——用「有 Count 键」区分，避免二次转换。
+    """
+    from .item_components import VERSION_ITEM_COMPONENTS_MIN, to_disk_item
+    if data_version < VERSION_ITEM_COMPONENTS_MIN:
+        return
+    items = value.get("Items")
+    if not isinstance(items, list):
+        return
+    converted: list[Any] = []
+    for item in items:
+        if isinstance(item, dict) and "Count" in item:
+            disk = to_disk_item(item, data_version)
+            converted.append(disk if disk is not None else item)
+        else:
+            converted.append(item)
+    value["Items"] = nbt.List(nbt.TAG_COMPOUND, converted)
+
+
 def build_chunk_nbt(
     chunk: ParsedChunk,
     registry: Any = None,
@@ -2243,6 +2265,7 @@ def build_chunk_nbt(
         value = entity.get("nbt")
         if not isinstance(value, dict):
             continue
+        _convert_block_entity_items(value, data_version)
         value.setdefault("x", nbt.Int(entity.get("x", 0)))
         value.setdefault("y", nbt.Int(entity.get("y", 0)))
         value.setdefault("z", nbt.Int(entity.get("z", 0)))

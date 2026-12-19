@@ -14,7 +14,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **可加载的世界** | 方块状态 ID → 真实方块名（`Name` + `Properties`），并生成 `level.dat`（出生点 = 退出位置） |
 | **真实生物群系** | 1.8 数字表 / 1.16 Registry Codec / 1.18+ `Registry Data` 动态注册表，逐版本识别 |
 | **容器内容** | **打开过的**箱子/木桶/潜影盒/熔炉等，内容直接写进导出世界的方块实体；含 `Set Slot` 增量更新（拿取/放入也同步）与**双箱 27+27 拆分**（1.13+ 按方块属性精确判定左右半格；协议限制：服务器只在你打开时才下发内容）；内容**跨会话累积**（`containers.json`），下次会话重发同一区块不会把箱子变空 |
-| **物品组件（1.20.5+）** | 按该版本 protocol.json 的类型树精确解析（含全部 50+ 种组件），容器内容在最新版本同样可捕获 |
+| **物品组件（1.20.5+）** | 按该版本 protocol.json 的类型树精确解析（含全部 50+ 种组件）；白名单组件（耐久/名称/lore/附魔/自定义数据等）转成磁盘 `components` 落盘，物品按 `DataVersion` 写 `count`+`components` 或 `Count`+`tag` |
 | **地图画** | `Map Data` 包累积 128×128 色板，导出为 `data/map_<id>.dat`（用 `/give @s filled_map[minecraft:map_id=<id>]` 取出查看） |
 | **实体快照** | 怪物/动物/矿车/掉落物/展示框（1.8+）：类型 + 坐标 + 朝向 + UUID + **装备（HandItems/ArmorItems）+ 生物血量 + 展示框内容与朝向 + 速度（`Motion`）**，写入 1.17+ 的 `entities/` 区域文件；**掉落物带 `Item`、命名生物带 `CustomName`、`Invisible`/`Glowing`/`Silent`/`NoGravity` 按元数据还原、生物带 `PersistenceRequired`（导出后不会自然消失）、血量缺元数据时用属性包的 `max_health` 兜底**，同一世界多次会话按 UUID 合并累积；**村民带 `VillagerData`（职业/类型/等级）与交易 `Offers`（右键过的村民才拿得到）**；1.8–1.12.2 走旧版 `Spawn Mob` / `Spawn Object` / `Spawn Player` / `Entity Metadata` 布局；1.21.11（774）的 `LpVec3` 速度字段按 Wiki 定义精确解码（静止实体只占 1 字节 `0x00`） |
 | **旧版内容还原** | 1.8–1.12.2 的数字物品 id（箱子/熔炉/展示框物品、潜影盒内嵌物品）与方块 metadata（朝向 / 开关 / 轴 / 等级 / 半格 / 双台阶 / 铁轨形状 / 按钮拉杆朝向 / 告示牌旋转等）在导出时还原为现代资源名与 `Properties`，门的上半朝向按相邻半块补齐；否则旧版世界里的楼梯、门、床、作物会全部退化为默认状态 |
@@ -575,13 +575,14 @@ ruff check .
   不写 `Attributes` 列表——属性名在 1.21.2 改过（`generic.max_health` →
   `max_health`），写错会让整个实体解析失败，而这里只需要一个数。
 - **实体与物品保真度：已审计但本轮未做的缺口（附理由）**
-  - **1.20.5+ 物品组件只保 `custom_data`**：附魔、自定义名称、lore、耐久（`damage`）、
-    药水内容、**潜影盒/收纳袋内容**目前都不落盘，物品 id 与数量保真。
-    不做逐组件迁移的理由：线上组件与磁盘 `components` 的 104 种形状并非一一对应
-    （`enchantments`、`equippable` 等结构随小版本变过），**映射错会让整件物品解码
-    失败变空气**，比现在「留下物品但剥掉附魔」更糟。可行路径是先白名单
-    `custom_name`/`item_name`/`lore`/`damage`/`max_damage`/`unbreakable`/`custom_data`
-    这 7 个形状确定的组件，其余丢弃，并加「任一映射失败 → 整件回退旧格式」的兜底。
+  - **1.20.5+ 物品组件：白名单迁移**：`damage` / `max_damage` / `unbreakable` /
+    `custom_name` / `item_name` / `lore` / `rarity` / `repair_cost` /
+    `custom_data`，以及 `enchantments` / `stored_enchantments`（附魔名来自配置阶段
+    的 `Registry Data`，抓不到就整条放弃）会转成磁盘 `components` 落盘；
+    其余组件（药水内容、潜影盒/收纳袋内容、`equippable` 等）仍丢弃。
+    1.20.5+ 的磁盘物品格式是 `{id, count, components}`，已按 `DataVersion` 分流
+    写出（更早版本仍是 `Count`/`tag`）；`custom_data` 在 1.20.5+ 写进
+    `components["minecraft:custom_data"]`。未知组件只丢该组件，不影响物品本体。
   - **村民交易只覆盖右键过的村民**：`Offers` 来自 `Trade List` 包，只有你打开过
     交易界面才有；职业/类型/等级来自元数据，按原版内置注册表顺序映射成资源名
     （1.14+），职业 id 越界时整条放弃（不写 `VillagerData` 也不写 `Offers`，

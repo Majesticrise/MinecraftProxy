@@ -235,6 +235,7 @@ def test_set_slot_flow():
     print("== Set Slot 增量更新 / 窗口会话（758）==")
     parser = ProtocolParser(allow_download=False)
     parser.protocol_version = 758
+    parser.data_version = 2975      # 1.18.2：物品仍是 Count/tag 时代
     parser.resolver.set_protocol_version(758)
     parser.state = ConnectionState.PLAY
     parser.item_names = dict(ITEM_NAMES)
