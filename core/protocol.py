@@ -171,21 +171,56 @@ DIMENSION_IDS = {
     "minecraft:the_end": 1,
 }
 
-_KNOWN_DIMENSION_HINTS = ("overworld", "nether", "end", "the_end")
+_EXACT_DIMENSION_KEYS = {
+    "overworld": "minecraft:overworld",
+    "the_nether": "minecraft:the_nether",
+    "the_end": "minecraft:the_end",
+}
 
 
 def _dimension_key(name: str) -> str:
-    """把维度名规整为已知识别的键；未知维度返回原名"""
+    """把维度名规整为已知识别的键；未知维度返回原名。
+
+    只认命名空间后的路径段精确匹配，不做子串启发——`minecraft:world2_nether`
+    这类自定义维度名不该被当成下界。
+    """
     if not name:
         return "minecraft:overworld"
-    lowered = name.lower()
-    for hint, key in (("nether", "minecraft:the_nether"),
-                      ("the_end", "minecraft:the_end"),
-                      ("end", "minecraft:the_end"),
-                      ("overworld", "minecraft:overworld")):
-        if hint in lowered:
-            return key
-    return name
+    return _EXACT_DIMENSION_KEYS.get(name.lower().rsplit(":", 1)[-1], name)
+
+
+def _parse_join_game_dimension(payload: bytes) -> tuple[str, str] | None:
+    """从 1.16 ~ 1.20.1 的 Join Game 里读出 (worldName, worldType)。
+
+    结构：entityId i32, isHardcore bool, gameMode u8, previousGameMode i8,
+    [worldNames 标识符数组（1.16.2 起才有）], dimensionCodec nbt,
+    worldType 标识符（维度类型）, worldName 标识符（当前维度）。
+
+    1.16 ~ 1.16.1 没有 worldNames 数组，两种布局都试一遍；
+    都不匹配时返回 None，由调用方保留默认维度。
+    """
+    for has_world_names in (True, False):
+        buf = PacketBuffer(payload)
+        try:
+            buf.read_int()          # Entity ID
+            buf.read_bool()         # Is hardcore
+            buf.read_ubyte()        # gameMode
+            buf.read_byte()         # previousGameMode
+            if has_world_names:
+                count = buf.read_varint()
+                if not 0 <= count <= 64:
+                    continue
+                for _ in range(count):
+                    buf.read_identifier()
+            _codec, end = nbt.parse_named_tag(payload, buf.offset)
+            buf.offset = end
+            world_type = buf.read_identifier()
+            world_name = buf.read_identifier()
+        except Exception:
+            continue
+        if world_type and world_name:
+            return world_name, world_type
+    return None
 
 
 def sections_for_dimension(name: str) -> tuple[int, int]:
@@ -284,6 +319,7 @@ class ProtocolParser:
         self.dimension: int = 0
         self.dimension_name: str = "minecraft:overworld"
         self.is_joined = False
+        self._chunk_parse_warned = False
         self.compression_threshold: int = -1
         # 镜像模式（mc-mirror-agent 旁路）：输入是客户端进程内解密后的明文帧，
         # 加密流不影响解析，因此检测到加密时只记信息日志而非提示安装 agent
@@ -702,53 +738,26 @@ class ProtocolParser:
         if self.chunk_family == "mid":
             self._try_parse_dimension_mid(payload)
             return
-        # 1.16 ~ 1.20.1：生物群系注册表随 Join Game 的 Registry Codec 下发
+        # 1.16 ~ 1.20.1：生物群系/维度类型注册表随 Join Game 的 Registry Codec 下发
         self._try_parse_registry_codec(payload)
-        try:
-            buf = PacketBuffer(payload)
-            buf.read_int()          # Entity ID
-            buf.read_bool()         # Is hardcore
-            count = buf.read_varint()
-            if not (0 <= count <= 64):
-                return
-            for _ in range(count):
-                buf.read_identifier()
-            buf.read_varint()       # Max players
-            buf.read_varint()       # View distance
-            buf.read_varint()       # Simulation distance
-            buf.read_bool()         # Reduced debug info
-            buf.read_bool()         # Enable respawn screen
-            buf.read_bool()         # Do limited crafting
-
-            dimension_name = None
-            for layout in ("identifier", "varint"):
-                snapshot = buf.offset
-                try:
-                    if layout == "identifier":
-                        buf.read_identifier()
-                    else:
-                        buf.read_varint()
-                    candidate = buf.read_identifier()
-                    if any(hint in candidate.lower() for hint in _KNOWN_DIMENSION_HINTS):
-                        dimension_name = candidate
-                        break
-                except Exception:
-                    pass
-                buf.offset = snapshot
-
-            if dimension_name:
-                self.dimension_name = dimension_name
-                key = _dimension_key(dimension_name)
-                self.dimension = DIMENSION_IDS.get(key, 0)
-                self.section_count, self.min_section_y = sections_for_protocol(
-                    self.protocol_version, dimension_name
-                )
-                logger.debug(
-                    f"维度 {dimension_name}: {self.section_count} 节, "
-                    f"最低节 Y={self.min_section_y}"
-                )
-        except Exception:
-            pass
+        parsed = _parse_join_game_dimension(payload)
+        if parsed is None:
+            logger.debug(
+                f"无法解析 Join Game 维度（协议 {self.protocol_version}），保留默认主世界"
+            )
+            return
+        world_name, world_type = parsed
+        self.dimension_name = world_name
+        self.dimension = DIMENSION_IDS.get(_dimension_key(world_type), 0)
+        # 高度是「维度类型」的属性：自定义维度名（如 minecraft:world2_nether）
+        # 不能按名字猜，必须用 worldType 查尺寸表
+        self.section_count, self.min_section_y = sections_for_protocol(
+            self.protocol_version, world_type
+        )
+        logger.debug(
+            f"维度 {world_name} (类型 {world_type}): {self.section_count} 节, "
+            f"最低节 Y={self.min_section_y}"
+        )
 
     def _try_parse_dimension_legacy(self, payload: bytes) -> None:
         """
@@ -815,22 +824,43 @@ class ProtocolParser:
         在载荷里查找 `\\x0a\\x00\\x00`（TAG_Compound + 空名字）且随后
         能解析出 `minecraft:worldgen/biome` 的位置。这样与版本无关。
         """
-        if self.biome_registry.is_network and self.biome_registry.count > 0:
-            return
         codec = self._find_registry_codec(payload)
         if codec is None:
             return
         try:
-            biomes = codec.get("minecraft:worldgen/biome")
-            names = self._extract_biome_names(biomes)
-            if names:
-                self.biome_registry.set_names(names, "Join Game Registry Codec")
-                logger.debug(
-                    f"生物群系注册表: {len(names)} 项 "
-                    f"[{self.biome_registry.source}]"
-                )
+            # 维度类型：自定义高度/最低节的维度在这里，必须总是应用
+            for name, entry in self._extract_dimension_types(
+                codec.get("minecraft:dimension_type")
+            ).items():
+                self._apply_dimension_type(name, entry)
+            if not (self.biome_registry.is_network and self.biome_registry.count > 0):
+                names = self._extract_biome_names(codec.get("minecraft:worldgen/biome"))
+                if names:
+                    self.biome_registry.set_names(names, "Join Game Registry Codec")
+                    logger.debug(
+                        f"生物群系注册表: {len(names)} 项 "
+                        f"[{self.biome_registry.source}]"
+                    )
         except Exception as exc:
             logger.debug(f"解析 Registry Codec 失败: {exc}")
+
+    @staticmethod
+    def _extract_dimension_types(node: Any) -> dict[str, Any]:
+        """
+        从 `minecraft:dimension_type` 节点提取 `{维度类型名: 定义}`。
+
+        节点形状与 biome 注册表一致：`{type: ..., value: {<name>: {...}}}`，
+        也兼容直接就是 `{<name>: {...}}` 的写法。
+        """
+        if not isinstance(node, dict):
+            return {}
+        value = node.get("value")
+        container = value if isinstance(value, dict) else node
+        return {
+            name: entry
+            for name, entry in container.items()
+            if isinstance(name, str) and name and name != "type"
+        }
 
     def _find_registry_codec(self, payload: bytes) -> dict[str, Any] | None:
         """用字节特征定位 Registry Codec 的 NBT 根标签"""
@@ -878,7 +908,17 @@ class ProtocolParser:
         elif self.debug:
             logger.debug(
                 f"区块包解析失败 (协议 {self.protocol_version}, 家族 {self.chunk_family}, "
-                f"节数 {self.section_count}, 负载 {len(payload)} 字节)"
+                f"节数 {self.section_count}, 最低节 {self.min_section_y}, "
+                f"负载 {len(payload)} 字节)"
+            )
+        elif not self._chunk_parse_warned:
+            # 非 debug 也要能发现「区块全丢」：每会话只提示一次，避免刷屏
+            self._chunk_parse_warned = True
+            logger.warning(
+                f"区块包解析失败 (协议 {self.protocol_version}, 家族 {self.chunk_family}, "
+                f"节数 {self.section_count}, 最低节 {self.min_section_y}, "
+                f"负载 {len(payload)} 字节)；后续同会话不再提示，"
+                f"加 --debug 查看每次失败"
             )
 
     def _parse_chunk_payload(self, payload: bytes) -> ParsedChunk | None:

@@ -826,6 +826,121 @@ def test_1_8_session_flow():
     check("区块捕获", len(captured) == 1, f"{captured}")
 
 
+def _build_modern_join_game(game_mode, world_names, world_type, world_name,
+                            with_world_names=True, dimension_types=None):
+    """构造 1.16 ~ 1.20.1 的 Join Game 载荷（含 Registry Codec）。"""
+    payload = bytearray()
+    payload += struct.pack(">i", 0)          # Entity ID
+    payload += b"\x00"                        # isHardcore
+    payload += bytes([game_mode])             # gameMode
+    payload += b"\xff"                        # previousGameMode = -1
+    if with_world_names:
+        payload += write_varint(len(world_names))
+        for name in world_names:
+            payload += write_string(name)
+    types = dimension_types or {
+        "minecraft:overworld": nbt.compound({"height": 384, "min_y": -64}),
+        "minecraft:the_nether": nbt.compound({"height": 256, "min_y": 0}),
+    }
+    codec = nbt.compound({
+        "minecraft:worldgen/biome": nbt.compound({
+            "type": nbt.String("minecraft:worldgen/biome"),
+            "value": nbt.compound({"minecraft:plains": nbt.compound({})}),
+        }),
+        "minecraft:dimension_type": nbt.compound({
+            "type": nbt.String("minecraft:dimension_type"),
+            "value": nbt.compound(types),
+        }),
+    })
+    payload += nbt.build_root(codec, "")
+    payload += write_string(world_type)
+    payload += write_string(world_name)
+    payload += struct.pack(">q", 0)          # hashedSeed
+    payload += write_varint(20)              # maxPlayers
+    payload += write_varint(10)              # viewDistance
+    payload += write_varint(10)              # simulationDistance
+    payload += b"\x00\x00\x00"               # reducedDebugInfo / respawnScreen / isDebug
+    payload += b"\x00"                        # isFlat
+    payload += b"\x00"                        # death: 无
+    payload += write_varint(0)               # portalCooldown
+    return bytes(payload)
+
+
+def test_modern_join_game_dimension():
+    print("\n== 1.16 ~ 1.20.1 Join Game 维度解析 ==")
+    from core.protocol import _dimension_key
+
+    names = ["minecraft:overworld", "minecraft:world2_nether",
+             "minecraft:world2_the_end", "minecraft:world_are"]
+
+    # 1) 生存模式（gameMode=0）：修复前这里是跨条目拼接的乱码 + 16 节
+    for game_mode in (0, 1, 2, 3):
+        payload = _build_modern_join_game(
+            game_mode, names, "minecraft:overworld", "minecraft:overworld")
+        parser = ProtocolParser(allow_download=False)
+        parser.protocol_version = 763
+        parser.chunk_family = chunk_format_family(763)
+        parser._on_login(payload)
+        check(f"gameMode={game_mode} 维度名", parser.dimension_name == "minecraft:overworld",
+              f"got {parser.dimension_name!r}")
+        check(f"gameMode={game_mode} 24 节 / -4",
+              (parser.section_count, parser.min_section_y) == (24, -4),
+              f"got {(parser.section_count, parser.min_section_y)}")
+
+    # 2) 下界：按维度类型取 16 节
+    payload = _build_modern_join_game(
+        0, ["minecraft:overworld", "minecraft:the_nether"],
+        "minecraft:the_nether", "minecraft:the_nether")
+    parser = ProtocolParser(allow_download=False)
+    parser.protocol_version = 763
+    parser.chunk_family = chunk_format_family(763)
+    parser._on_login(payload)
+    check("下界维度名", parser.dimension_name == "minecraft:the_nether",
+          f"got {parser.dimension_name!r}")
+    check("下界 16 节 / 0",
+          (parser.section_count, parser.min_section_y) == (16, 0),
+          f"got {(parser.section_count, parser.min_section_y)}")
+
+    # 3) 1.16 ~ 1.16.1：没有 worldNames 数组
+    payload = _build_modern_join_game(
+        0, [], "minecraft:overworld", "minecraft:overworld", with_world_names=False)
+    parser = ProtocolParser(allow_download=False)
+    parser.protocol_version = 751
+    parser.chunk_family = chunk_format_family(751)
+    parser._on_login(payload)
+    check("无 worldNames 数组仍能解析", parser.dimension_name == "minecraft:overworld",
+          f"got {parser.dimension_name!r}")
+
+    # 4) 自定义维度类型（512 高度）来自 Registry Codec
+    payload = _build_modern_join_game(
+        0, ["mymod:sky"], "mymod:sky", "mymod:sky",
+        dimension_types={"mymod:sky": nbt.compound({"height": 512, "min_y": 0})})
+    parser = ProtocolParser(allow_download=False)
+    parser.protocol_version = 763
+    parser.chunk_family = chunk_format_family(763)
+    parser._on_login(payload)
+    check("自定义维度类型 32 节 / 0",
+          (parser.section_count, parser.min_section_y) == (32, 0),
+          f"got {(parser.section_count, parser.min_section_y)}")
+
+    # 5) 截断 / 畸形载荷不抛异常，保持默认主世界
+    for bad in (b"", b"\x00\x00\x00", payload[:12]):
+        parser = ProtocolParser(allow_download=False)
+        parser.protocol_version = 763
+        parser.chunk_family = chunk_format_family(763)
+        parser._on_login(bad)
+        check("畸形载荷保持默认主世界",
+              parser.dimension_name == "minecraft:overworld"
+              and (parser.section_count, parser.min_section_y) == (24, -4),
+              f"got {parser.dimension_name!r}")
+
+    # 6) 维度名不再做子串启发
+    check("world2_nether 不被当成下界",
+          _dimension_key("minecraft:world2_nether") == "minecraft:world2_nether",
+          f"got {_dimension_key('minecraft:world2_nether')}")
+    check("原版下界仍归并", _dimension_key("minecraft:the_nether") == "minecraft:the_nether")
+
+
 def main():
     print("== 多版本兼容测试 ==")
     test_legacy_parse()
@@ -846,6 +961,7 @@ def main():
     test_version_family()
     test_legacy_mapping()
     test_legacy_state_id()
+    test_modern_join_game_dimension()
     print(f"\n===== 多版本测试: {PASS} 通过, {FAIL} 失败 =====")
     return 1 if FAIL else 0
 
