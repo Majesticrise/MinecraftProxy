@@ -25,7 +25,9 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 | **多玩家安全** | 进程级共享锁，并发写同一区域文件不会损坏 |
 | **光照保真** | `SkyLight` / `BlockLight` 写入对应 section；1.18+ 独立下发的 `Update Light` 包同样按节合并（区块已落盘则原子读改写补上） |
 | **方块改动追平** | `Block Change` / `Multi Block Change` 逐格记录，区块未落盘并进内存、已落盘原子读改写，会话结束再兜底补写——导出的就是**退出那一刻**的方块状态 |
-| **世界时间/难度** | `Update Time` / `Game State Change` / `Server Difficulty` 写进 `level.dat` 的 `DayTime` / `GameType` / `Difficulty` |
+| **世界时间/难度** | `Update Time` / `Game State Change` / `Server Difficulty` 写进 `level.dat` 的 `DayTime` / `GameType` / `Difficulty`（26.1+ 按新布局拆到 `data/minecraft/*.dat`） |
+| **双世界目录布局** | 26.1 把 `region/` 搬进 `dimensions/minecraft/overworld/`、`playerdata/` 搬进 `players/data/`、`data/map_N.dat` 搬进 `data/minecraft/maps/N.dat`，`level.dat` 里的世界生成设置/游戏规则/天气/时钟拆成 `data/minecraft/*.dat`。导出时**默认跟随服务端 DataVersion** 自动选择旧布局（≤26.0）或新布局（26.1+），也可用 `--world-layout old|new` 强制指定（换客户端版本加载时用） |
+| **启动先选运行模式** | 交互启动时先问「代理 / 镜像」，再问本地地址与目标（镜像则问镜像端口）；`--mode proxy|mirror` 可直接指定，`--no-prompt` 时按默认值（proxy）走 |
 | **方块实体更新** | 区块发出后改动的告示牌文字、置物架（Shelf，1.21.9，可放 3 格物品）等方块实体，由 `Block Entity Data` 包按坐标合并回区块（去重 / 缺 `id` 自动继承 / 按维度隔离），会话收尾兜底写盘 |
 | **结构识别** | 服务器从不下发结构数据（`Map Chunk` 从 1.13 到 1.21 都没有结构字段），因此按「方块签名 + 聚类」在客户端侧推断村庄 / 要塞 / 林地府邸 / 试炼密室等 14 类结构（另识别地牢、紫水晶洞两个地物，只进 JSON），再按真实 1.21.10 的格式写回存档：`structures.starts`（键是**变体 ID**，带 `Children` jigsaw 片段）与 `structures.References`（**Compound**，`结构ID → LongArray`，x 低 32 位 / z 高 32 位）；同时输出 `structures.json` 便于外部工具读取。判定不成立就什么都不写（不伪造），置信度分 `high` / `medium` / `low`；坐标按变体分 `center` / `estimate` 两档（`type_trust` / `variant_trust`），每个实例带生效值 `origin_trust` 与三种候选坐标；写 NBT 前用旁路文件探路，保证 **JSON 必定随 NBT 一起产出**，且**报告跨会话累积**不覆盖；`--no-structures` 关闭，`--structures-nbt {off,starts,full}` 控制回填粒度 |
 | **分阶段重发** | 服务器常把同一区块分批下发（先空壳、后补光照/方块实体）；只保留**完成度更高**的版本，覆盖写入时会把已捕获的容器内容重新合并进去，不会因「更完整版本到达」而丢箱子内容 |
@@ -282,7 +284,7 @@ MinecraftProxy/
 ## 使用
 
 ```bash
-# 交互式（会依次询问监听地址、端口、目标服务器）
+# 交互式（先选运行模式 代理/镜像，再问监听地址、端口、目标服务器、目录布局）
 python main.py
 
 # 直接指定目标
@@ -296,6 +298,11 @@ python main.py --target mc.example.com --block-map ./blocks.json
 
 # 镜像模式（正版验证服务器，需 mc-mirror-agent，见下文）
 python main.py --mirror-port 25566 --world-dir ./downloaded_world
+# 同上，用显式模式（不给 --mirror-port 时默认 25566）
+python main.py --mode mirror --world-dir ./downloaded_world
+
+# 强制旧版目录布局（连 26.1+ 服，用 ≤26.0 客户端加载）
+python main.py --target mc.example.com --world-layout old
 
 # 一键自检（环境 / 数据表 / 端口 / JDK / agent）
 python main.py --doctor
@@ -313,8 +320,10 @@ python main.py --target mc.example.com --debug
 |---|---|---|
 | `--local-host` | `127.0.0.1` | 本地监听地址 |
 | `--local-port` | `25565` | 本地监听端口 |
+| `--mode` | 交互询问 | `proxy`=代理 / `mirror`=镜像；不写且没有 `--mirror-port` 时启动会问 |
+| `--world-layout` | `auto` | 世界目录布局：`auto`=跟随服务端 DataVersion，`old`=旧版（≤26.0），`new`=新版（26.1+） |
 | `--target` | 交互询问 | 目标服务器 `host[:port]`（只写域名时自动查 `_minecraft._tcp` SRV；镜像模式下不需要） |
-| `--mirror-port` | 无 | 镜像模式：监听该端口接收 mc-mirror-agent 的明文帧 |
+| `--mirror-port` | 无 | 镜像模式：监听该端口接收 mc-mirror-agent 的明文帧（`--mode mirror` 下不给则用 `25566`） |
 | `--world-dir` | `./downloaded_world` | 世界输出目录 |
 | `--block-map` | 无 | 指定 `blocks.json` |
 | `--no-download` | 关 | 禁止联网下载方块表 |
@@ -338,6 +347,31 @@ python main.py --target mc.example.com --debug
 
 按 `Ctrl+C`（或发送 `SIGTERM`）即可优雅退出：程序会先停止接受新连接、
 等待所有正在写入的区块落盘（含 `fsync`），再生成 `level.dat`。
+
+### 世界目录布局：旧版（≤26.0）与新版（26.1+）
+
+26.1（DataVersion 4786）改了整个存档目录结构。本程序导出的是**服务端下发的
+区块**，所以必须用与客户端一致的布局，否则游戏会按新路径找不到区块，表现为「空世界」。
+
+| 内容 | 旧布局（≤26.0） | 新布局（26.1+） |
+|---|---|---|
+| 主世界区块 | `region/` | `dimensions/minecraft/overworld/region/` |
+| 下界 / 末地 | `DIM-1/`、`DIM1/` | `dimensions/minecraft/the_nether/`、`.../the_end/` |
+| 实体快照 | `entities/` | `dimensions/minecraft/overworld/entities/` |
+| 玩家数据 | `playerdata/<uuid>.dat` | `players/data/<uuid>.dat` |
+| 地图画 | `data/map_<id>.dat` | `data/minecraft/maps/<id>.dat` |
+| 世界生成设置 | `level.dat` 的 `WorldGenSettings` | `data/minecraft/world_gen_settings.dat` |
+| 游戏规则 | `level.dat` 的 `GameRules` / `game_rules` | `data/minecraft/game_rules.dat` |
+| 天气 / 世界时钟 | `level.dat` 的 `raining` / `DayTime` | `data/minecraft/weather.dat`、`world_clocks.dat` |
+| 单机玩家 | `level.dat` 的 `Data.Player` | `level.dat` 的 `singleplayer_uuid` |
+
+- **默认 `auto`**：登录时拿到服务端 DataVersion 后自动判定（≥4786 用新布局，
+  否则旧布局），日志会打印「世界目录布局: 新版 26.1+ / 旧版 ≤26.0」。
+- **`--world-layout old`**：连 26.1+ 服也按旧路径写，供旧版客户端加载；
+  `--world-layout new` 反之。显式指定与 DataVersion 冲突时日志会警告。
+- **同一目录里已有另一种布局**时也会警告（两种布局混写客户端可能读不到区块），
+  建议换 `--world-dir`。
+- 启动交互会问一次布局（默认 `auto`，直接回车即可）。
 
 ### 实战测试流程
 
@@ -477,7 +511,7 @@ python run_tests.py selftest       # 单个套件（子串匹配）
 python tests/audit.py              # 能力边界审计
 ```
 
-当前 25 个套件共 1677 条断言，全部通过：
+当前 26 个套件共 1900 条断言，全部通过：
 
 | 套件 | 断言数 | 覆盖 |
 |---|---|---|
@@ -494,17 +528,18 @@ python tests/audit.py              # 能力边界审计
 | `biome_test.py` | 97 | **生物群系识别**（1.8 / 1.16 数字表 / 1.18+ 网络注册表 / 降采样 / 归一化） |
 | `onlinemode_test.py` | 16 | **正版服检测**（Encryption Request 探测 / 精确表别名 / agent 安装提示 / 镜像模式不告警） |
 | `mirror_test.py` | 16 | **镜像模式**（协议 magic / 登录链端到端 / 真实固件落盘 / STATUS 静默） |
-| `extracapture_test.py` | 63 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor） |
+| `extracapture_test.py` | 188 | **附加捕获**（容器三格式解析与两条合并路径 / 方块实体更新合并 / 地图色板索引 / 实体 NBT 逐项 / 出生点 / doctor / **容器跨会话 sidecar / 村民交易与等级经验 / 物品组件与磁盘格式 / 玩家背包与末影箱**） |
 | `blockentity_update_test.py` | 20 | **方块实体更新**（同坐标去重 / 缺 id 继承 / 空 NBT 忽略 / 已落盘区块读改写 / 会话收尾兜底 / 展示框 Facing 与 ItemRotation） |
 | `legacy112_test.py` | 251 | **1.12 兼容补齐**（数字物品 id → 资源名 / 潜影盒内嵌物品 / 区块内方块实体物品 / metadata → Properties 家族表（含双台阶、无缝双台阶拆整块、门铰链、中继器朝向延迟、比较器充能、活板门朝向、动力铁轨充能、按钮/拉杆/告示牌/唱片机/阳光探测器）/ 门上下半朝向按邻居补齐（同 section 与跨 section）/ **缺省与非法属性回退到 `defaultState`** / 旧版 Update Block Entity / Spawn Mob·Object·Player 与 Entity Metadata 两种布局 / 探测 / 状态 ID） |
 | `srv_test.py` | 32 | **SRV 解析**（查询报文编码 / 压缩指针响应 / NXDOMAIN 与 target="." / 显式端口与 A 记录回退 / 优先级选择 / 系统 DNS 服务器） |
 | `protocol_774_test.py` | 91 | **1.21.11 兼容性**（配置阶段包表与方向别名 / 求值器 native 类型 / **LpVec3 编解码（Wiki 四组样向量 + 静止单字节）** / 774 Spawn Entity·Teleport·Sync Entity Position / 静止与移动矿车 / 容器覆盖统计 / Synchronize Player Position / Map Data 图标 / 压缩帧有界解压 / 路径穿越与 NBT 钳制 / `.mcc` 外置区块 / **方块增量（Block Change·Multi Block Change·Update Light）与 level.dat 时间难度**） |
 | `structures_test.py` | 230 | **结构识别与回填**（签名表自检 / 长整型打包对照真实值 / 扫描三种节布局 / 切比雪夫聚类 / 变体解析与负向降级 / `starts` 键集合与 jigsaw 子键**逐键对照真实 1.21.10 世界** / `References` 合并与去重 / 写盘计划 / NBT 往返 / 协议层与 CLI 接线 / **端到端落盘并读回 `.mca` 与 `structures.json`** / origin 分级与钟优先 / 变体级信任表与协议过滤 / 探路失败跳过 NBT / **跨会话累积与重复抑制**） |
 | `protosession_test.py` | 57 | **运行时协议数据**（protocol.json 求值器与 ID 表生成 / Set Slot 增量与窗口会话 / 装备与元数据 / 双箱拆分） |
-| `version_encoding_test.py` | 41 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data） |
+| `version_encoding_test.py` | 53 | **跨版本编码边界**（`trustEdges` 757–762 / 高度图 NBT 具名与匿名 / 方块实体 NBT 分族 / 高度图 0 基枚举 / tile_entity_data / **Chunk Biomes 群系增量**） |
 | `registry_fallback_test.py` | 47 | **注册表回退与模组方块**（按协议号就近选版本 / 26.x 配置完整性 / 未知 ID 降级与告警 / `--block-map` 模组注册表） |
 | `chunk_dedup_test.py` | 34 | **分阶段重发去重**（完成度计算 / 只允许更高完成度覆盖 / 覆盖后容器内容不丢 / 去重表与容器补丁的内存上限 / 统计口径 / **1.12 区块落盘后的属性与物品**） |
 | `packaging_test.py` | 40 | **打包与冻结路径**（源码/冻结两套根目录 / 不可写回退 `%LOCALAPPDATA%` / **8.3 短名与 `..` 路径归一化** / doctor 进程内入口 / `--version` / 构建脚本 dry-run / spec 是 onedir / CI 工作流配置与 tag 版本校验） |
+| `world_layout_test.py` | 71 | **世界目录双布局**（auto 跟随 DataVersion / 显式 old·new 覆盖 / 新旧维度目录与路径穿越 / AnvilWriter 与提取器落盘路径 / 地图与玩家数据路径 / 26.1 `level.dat` 与 `data/minecraft/*.dat` / 1.21.11+ 游戏规则命名空间 id / `--mode`·`--world-layout` 参数与冲突校验） |
 | `spec_validator.py` | 104 | **独立**规范校验（自写 NBT 读取器，对照真实 1.21.10 世界） |
 
 > 注：`spec_validator.py` 依赖本地金样本数据（真实 1.21.10 世界 + 官方

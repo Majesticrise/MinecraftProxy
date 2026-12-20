@@ -80,6 +80,7 @@ class _DummyServer:
     allow_download = False
     structures = True
     structures_nbt = "full"
+    world_layout = "auto"
 
 
 # ---------------------------------------------------------------- 单元
@@ -142,7 +143,8 @@ async def e2e_full_session():
             logging.getLogger("core.chunk_extractor").removeHandler(cap)
 
         check((Path(tmp) / "level.dat").exists(), "会话结束生成 level.dat")
-        regions = list((Path(tmp) / "region").glob("r.*.mca"))
+        # 协议 777 = 26.3 → 26.1+ 新布局
+        regions = list(Path(tmp).rglob("r.*.mca"))
         check(bool(regions), "区块已写入 .mca 区域文件")
         stats_msg = [m for _l, m in cap.records if "区块统计" in m]
         check(bool(stats_msg), f"输出区块统计 ({stats_msg[:1]})")

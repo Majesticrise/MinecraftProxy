@@ -30,11 +30,13 @@ from core.dns_srv import resolve_minecraft_target  # noqa: E402
 from core.logger import set_global_level, setup_logger  # noqa: E402
 from core.mirror import MirrorServer  # noqa: E402
 from core.proxy import MinecraftProxy  # noqa: E402
+from core.world_layout import LAYOUT_AUTO, ensure_world_dirs  # noqa: E402
 
 # 用程序名作为日志前缀，避免出现 "__main__" 这种不专业的名字
 logger = setup_logger("MinecraftProxy")
 
 DEFAULT_PORT = 25565
+DEFAULT_MIRROR_PORT = 25566
 
 
 def parse_server_address(addr):
@@ -93,6 +95,35 @@ def interactive_input(prompt, default="", required=True):
         print("输入不能为空，请重新输入。")
 
 
+def interactive_choice(prompt, choices, default, labels=None):
+    """交互式单选：只接受 choices 里的值（也接受 labels 里的中文别名）"""
+    labels = labels or {}
+    hint = " / ".join(f"{key}={labels.get(key, key)}" for key in choices)
+    prompt = f"{prompt}（{hint}）"
+    if default:
+        prompt = f"{prompt} (默认: {default})"
+    alias = {key: key for key in choices}
+    for key, label in labels.items():
+        if key in choices and label:
+            alias[label] = key
+    while True:
+        value = input(prompt + ": ").strip().lower()
+        if not value:
+            if default:
+                return default
+            continue
+        if value in alias:
+            return alias[value]
+        print(f"无效输入，请填 {' / '.join(choices)} 之一。")
+
+
+MODE_PROXY = "proxy"
+MODE_MIRROR = "mirror"
+MODE_CHOICES = (MODE_PROXY, MODE_MIRROR)
+MODE_LABELS = {MODE_PROXY: "代理", MODE_MIRROR: "镜像"}
+LAYOUT_LABELS = {LAYOUT_AUTO: "跟随服务端", "old": "旧版(≤26.0)", "new": "新版(26.1+)"}
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="MinecraftProxy",
@@ -139,6 +170,20 @@ def build_parser():
         type=int,
         default=8,
         help="同时允许的客户端连接数上限 (默认: 8)",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=(MODE_PROXY, MODE_MIRROR),
+        default=None,
+        help="运行模式：proxy=代理（默认）/ mirror=镜像（需 mc-mirror-agent）；"
+             "不给且没写 --mirror-port 时启动会询问",
+    )
+    parser.add_argument(
+        "--world-layout",
+        choices=("auto", "old", "new"),
+        default=None,
+        help="世界目录布局：auto=跟随服务端 DataVersion（默认），"
+             "old=旧版（≤26.0），new=新版（26.1+）",
     )
     parser.add_argument(
         "--mirror-port",
@@ -227,8 +272,10 @@ async def _run_mirror(args) -> int:
 
     world_path = Path(args.world_dir)
     world_path.mkdir(parents=True, exist_ok=True)
-    for dim in ("", "DIM-1", "DIM1"):
-        (world_path / dim / "region").mkdir(parents=True, exist_ok=True)
+    layout = getattr(args, "world_layout", None) or LAYOUT_AUTO
+    if layout != LAYOUT_AUTO:
+        # auto 时布局要等登录拿到服务端 DataVersion 才知道，由提取器自己建目录
+        ensure_world_dirs(world_path, layout)
 
     server = MirrorServer(
         host="127.0.0.1",
@@ -240,11 +287,13 @@ async def _run_mirror(args) -> int:
         max_sessions=max(1, args.max_connections),
         structures=not args.no_structures,
         structures_nbt=args.structures_nbt,
+        world_layout=layout,
     )
 
     agent_jar = "mc-mirror-agent.jar"
     print("\n=== Minecraft 镜像模式（mc-mirror-agent） ===\n")
     print(f"  世界目录 : {world_path.absolute()}")
+    print(f"  目录布局 : {LAYOUT_LABELS.get(layout, layout)}")
     print(f"  镜像监听 : 127.0.0.1:{args.mirror_port}")
     print("\n  等待 agent 连接。若游戏还没配置过，请在启动器的 JVM 参数中加入：\n")
     print(f"      -javaagent:<{agent_jar} 的完整路径>=127.0.0.1:{args.mirror_port}")
@@ -312,7 +361,35 @@ async def run(argv=None):
         )
         return result.returncode
 
-    if args.mirror_port:
+    mode = args.mode
+    if mode is None:
+        if args.mirror_port:
+            mode = MODE_MIRROR
+        elif no_prompt:
+            mode = MODE_PROXY
+        else:
+            mode = interactive_choice(
+                "运行模式", MODE_CHOICES, MODE_PROXY, MODE_LABELS)
+    if mode == MODE_PROXY and args.mirror_port:
+        logger.error("--mode proxy 与 --mirror-port 不能同时使用")
+        return 2
+    if mode == MODE_MIRROR and args.mirror_port is None:
+        if no_prompt:
+            args.mirror_port = DEFAULT_MIRROR_PORT
+        else:
+            args.mirror_port = int(interactive_input(
+                "镜像监听端口", default=str(DEFAULT_MIRROR_PORT)))
+
+    layout = args.world_layout
+    if layout is None:
+        if no_prompt:
+            layout = LAYOUT_AUTO
+        else:
+            layout = interactive_choice(
+                "世界目录布局", ("auto", "old", "new"), LAYOUT_AUTO, LAYOUT_LABELS)
+    args.world_layout = layout
+
+    if mode == MODE_MIRROR:
         return await _run_mirror(args)
 
     print("\n=== Minecraft 代理配置 ===\n")
@@ -365,10 +442,13 @@ async def run(argv=None):
     # 创建世界目录（模组维度会在运行时按需创建）
     world_path = Path(args.world_dir)
     world_path.mkdir(parents=True, exist_ok=True)
-    for dim in ("", "DIM-1", "DIM1"):
-        (world_path / dim / "region").mkdir(parents=True, exist_ok=True)
+    layout = args.world_layout
+    if layout != LAYOUT_AUTO:
+        # auto 时布局要等登录拿到服务端 DataVersion 才知道，由提取器自己建目录
+        ensure_world_dirs(world_path, layout)
 
     logger.info(f"世界目录: {world_path.absolute()}")
+    logger.info(f"目录布局: {LAYOUT_LABELS.get(layout, layout)}")
     logger.info(f"代理监听: {local_host}:{local_port}")
     logger.info(f"目标服务器: {target_addr}")
     if (resolved_host, resolved_port) != (target_host, target_port):
@@ -387,6 +467,7 @@ async def run(argv=None):
         max_sessions=max(1, args.max_connections),
         structures=not args.no_structures,
         structures_nbt=args.structures_nbt,
+        world_layout=layout,
     )
 
     # 优雅关闭：收到 SIGINT/SIGTERM 时取消 serve_forever，进入 finally 做收尾

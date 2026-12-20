@@ -56,6 +56,8 @@ SUITES = [
      "structures_test.py"),
     ("打包与冻结路径测试（frozen 路径 / doctor 入口 / --version / CI 配置）",
      "packaging_test.py"),
+    ("世界目录双布局（≤26.0 旧布局 / 26.1+ 新布局 / 启动参数）",
+     "world_layout_test.py"),
     ("独立规范校验（对照真实 1.21.10 世界，不依赖项目代码）", "spec_validator.py"),
 ]
 

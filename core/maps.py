@@ -20,11 +20,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from . import nbt
 from .datatypes import PacketBuffer
 from .logger import setup_logger
+from .world_layout import LAYOUT_AUTO, map_file_path, resolve_layout
 
 logger = setup_logger(__name__)
 
@@ -118,16 +117,23 @@ class MapCollector:
         return len(self._canvases)
 
     def write_maps(self, world_dir: str, data_version: int,
-                   dimension: str = "minecraft:overworld") -> int:
-        """把所有画布写为 data/map_<id>.dat，返回写入张数（无内容则 0）。"""
+                   dimension: str = "minecraft:overworld",
+                   layout: str | None = None) -> int:
+        """把所有画布写为地图数据文件，返回写入张数（无内容则 0）。
+
+        路径随世界目录布局变化：
+          旧布局（≤26.0） data/map_<id>.dat
+          新布局（26.1+） data/minecraft/maps/<id>.dat
+        """
         if not self._canvases:
             return 0
-        out_dir = Path(world_dir) / "data"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        if layout is None:
+            layout = resolve_layout(LAYOUT_AUTO, data_version)
         written = 0
         for map_id, canvas in self._canvases.items():
             try:
-                path = out_dir / f"map_{map_id}.dat"
+                path = map_file_path(world_dir, map_id, layout)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 if path.exists():
                     continue  # 不覆盖（可能是真实世界已有的地图）
                 scale, locked = self._last_params.get(map_id, (0, True))
@@ -156,7 +162,11 @@ class MapCollector:
             except Exception as exc:
                 logger.error(f"写 map_{map_id}.dat 失败: {exc}")
         if written:
-            logger.info(f"地图数据: 已写入 {written} 张 -> data/map_*.dat")
+            logger.info(
+                "地图数据: 已写入 %d 张 -> %s",
+                written,
+                "data/minecraft/maps/<id>.dat" if layout == "new"
+                else "data/map_<id>.dat")
         return written
 
 

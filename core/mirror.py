@@ -66,10 +66,13 @@ class MirrorSession:
             structures=server.structures,
             structures_nbt=server.structures_nbt,
         )
-        self.extractor = ChunkExtractor(server.world_dir, debug=server.debug)
+        self.extractor = ChunkExtractor(
+            server.world_dir, debug=server.debug,
+            world_layout=server.world_layout)
         self.parser.on_chunk_complete = self.extractor.save_chunk
         self.parser.task_tracker = self.extractor.track_write
         self.parser.on_container_items = self.extractor.update_container_items
+        self.parser.on_data_version = self.extractor.set_data_version
 
     # ------------------------------------------------------------------ 运行
     async def run(self) -> None:
@@ -157,7 +160,7 @@ class MirrorSession:
             in (ConnectionState.LOGIN, ConnectionState.CONFIGURATION, ConnectionState.PLAY)
         )
         if meaningful:
-            self.extractor.data_version = self.parser.data_version
+            self.extractor.set_data_version(self.parser.data_version)
             await self.parser.finalize_captures(
                 self.server.world_dir, self.extractor)
             await self.extractor.shutdown()
@@ -202,6 +205,7 @@ class MirrorServer:
         max_sessions: int = 8,
         structures: bool = True,
         structures_nbt: str = "full",
+        world_layout: str = "auto",
     ):
         self.host = host
         self.port = port
@@ -212,6 +216,7 @@ class MirrorServer:
         self.max_sessions = max_sessions
         self.structures = structures
         self.structures_nbt = structures_nbt
+        self.world_layout = world_layout
         self.server: asyncio.Server | None = None
         self.sessions: list[MirrorSession] = []
         self._ever_connected = False

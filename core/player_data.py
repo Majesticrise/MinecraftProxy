@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import gzip
 import uuid as _uuid
-from pathlib import Path
 from typing import Any
 
 from . import nbt
 from .item_components import to_disk_item
 from .logger import setup_logger
+from .world_layout import LAYOUT_AUTO, player_data_dir, resolve_layout
 
 logger = setup_logger(__name__)
 
@@ -174,18 +174,17 @@ class PlayerData:
         root["EnderItems"] = nbt.List(nbt.TAG_COMPOUND, ender)
         return root
 
-    def write(self, world_dir: str, data_version: int) -> bool:
-        """写 playerdata/<uuid>.dat（26.1+ 是 players/data/<uuid>.dat）。"""
+    def write(self, world_dir: str, data_version: int,
+              layout: str | None = None) -> bool:
+        """写玩家数据文件（旧布局 playerdata/<uuid>.dat，26.1+ players/data/<uuid>.dat）。"""
         if not self.uuid or not self.has_data:
             return False
         try:
             root = self.build_nbt(data_version)
             raw = nbt.build_root(root, "")
-            base = Path(world_dir)
-            if data_version >= VERSION_PLAYER_DATA_DIR_MIN:
-                path = base / "players" / "data" / f"{self.uuid}.dat"
-            else:
-                path = base / "playerdata" / f"{self.uuid}.dat"
+            if layout is None:
+                layout = resolve_layout(LAYOUT_AUTO, data_version)
+            path = player_data_dir(world_dir, layout) / f"{self.uuid}.dat"
             path.parent.mkdir(parents=True, exist_ok=True)
             with gzip.open(path, "wb") as fh:
                 fh.write(raw)

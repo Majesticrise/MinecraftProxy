@@ -7,4 +7,4 @@ MinecraftProxy 内部模块
 程序入口: ../main.py
 """
 
-__version__ = "2.7.14"
+__version__ = "2.8.0"

@@ -74,6 +74,7 @@ from .structures import (
     variant_trust_table,
     write_plan,
 )
+from .world_layout import LAYOUT_AUTO, resolve_layout
 
 logger = setup_logger(__name__)
 
@@ -349,6 +350,9 @@ class ProtocolParser:
         self.task_tracker: Callable[[Any], Any] | None = None
         # 容器内容回调：(维度, x, y, z, items) -> 协程或 None（由 extractor 提供）
         self.on_container_items: Callable[[Any, int, int, int, list], Any] | None = None
+        # DataVersion 就绪回调：登录阶段解析出 data_version 后调用，
+        # 用于让提取器按服务端版本切换世界目录布局（26.1+ / ≤26.0）
+        self.on_data_version: Callable[[int], Any] | None = None
 
         # ---- 附加捕获（容器内容 / 地图画 / 实体快照 / 玩家位置）----
         self.item_names: dict[int, str] | None = None
@@ -528,6 +532,11 @@ class ProtocolParser:
             return
         self._registry_loaded_for = protocol_version
         self.data_version = PROTOCOL_DATA_VERSION.get(protocol_version, DEFAULT_DATA_VERSION)
+        if self.on_data_version is not None:
+            try:
+                self.on_data_version(self.data_version)
+            except Exception as exc:
+                logger.debug(f"DataVersion 回调失败（已忽略）: {exc}")
         try:
             self.registry = load_registry(
                 protocol_version,
@@ -1620,9 +1629,14 @@ class ProtocolParser:
         地图画写 data/map_*.dat、实体快照写 entities/*.mca、
         玩家最后位置 -> level.dat 出生点。
         """
+        # 世界目录布局：优先用提取器已解析的布局（含 --world-layout 覆盖），
+        # 没有提取器时按服务端 DataVersion 自动判定
+        layout = getattr(extractor, "layout", None)
+        if layout is None:
+            layout = resolve_layout(LAYOUT_AUTO, self.data_version)
         try:
             self.map_collector.write_maps(world_dir, self.data_version,
-                                          self.dimension_name)
+                                          self.dimension_name, layout=layout)
         except Exception as exc:
             logger.error(f"地图数据写盘失败: {exc}")
         if self.entity_tracker.count:
@@ -1647,13 +1661,12 @@ class ProtocolParser:
                 math.floor(self.player_pos[1]),
                 math.floor(self.player_pos[2]))
         # 玩家背包 / 末影箱 -> playerdata/<uuid>.dat（26.1+ 在 players/data/）
-        from .player_data import VERSION_PLAYER_DATA_DIR_MIN
         self.player_data.dimension = self.dimension_name
         self.player_data.position = self.player_pos
         self.player_data.rotation = self.player_rotation
         if self.player_data.has_data and self.player_data.uuid:
             try:
-                self.player_data.write(world_dir, self.data_version)
+                self.player_data.write(world_dir, self.data_version, layout=layout)
             except Exception as exc:
                 logger.error(f"玩家数据写盘失败: {exc}")
 
@@ -1665,10 +1678,10 @@ class ProtocolParser:
                 "game_mode": self.game_mode,
                 "difficulty": self.difficulty,
             }
-            # 单机玩家：≤26.0 写 level.dat 的 Player（优先于 playerdata 文件）；
-            # 26.1+ 改成 singleplayer_uuid，指向 players/data/<uuid>.dat
+            # 单机玩家：旧布局写 level.dat 的 Player（优先于 playerdata 文件）；
+            # 新布局（26.1+）改成 singleplayer_uuid，指向 players/data/<uuid>.dat
             if self.player_data.has_data and self.player_data.uuid:
-                if self.data_version >= VERSION_PLAYER_DATA_DIR_MIN:
+                if layout == "new":
                     world_state["singleplayer_uuid"] = self.player_data.uuid
                 else:
                     player_nbt = self.player_data.build_nbt(self.data_version)

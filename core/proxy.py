@@ -65,6 +65,7 @@ class ClientSession:
         allow_download: bool = True,
         structures: bool = True,
         structures_nbt: str = "full",
+        world_layout: str = "auto",
     ):
         self.client_reader = client_reader
         self.client_writer = client_writer
@@ -77,6 +78,7 @@ class ClientSession:
         self.allow_download = allow_download
         self.structures = structures
         self.structures_nbt = structures_nbt
+        self.world_layout = world_layout
 
         self.server_reader: asyncio.StreamReader | None = None
         self.server_writer: asyncio.StreamWriter | None = None
@@ -89,7 +91,8 @@ class ClientSession:
             structures=structures,
             structures_nbt=structures_nbt,
         )
-        self.chunk_extractor = ChunkExtractor(world_dir, debug=debug)
+        self.chunk_extractor = ChunkExtractor(
+            world_dir, debug=debug, world_layout=world_layout)
 
         self.is_running = True
         self.client_addr = None
@@ -323,6 +326,8 @@ class ClientSession:
         self.protocol_parser.task_tracker = self.chunk_extractor.track_write
         # 容器内容（打开过的箱子等）合并进方块实体
         self.protocol_parser.on_container_items = self.chunk_extractor.update_container_items
+        # 登录阶段拿到服务端 DataVersion 后，按它切换世界目录布局（26.1+ / ≤26.0）
+        self.protocol_parser.on_data_version = self.chunk_extractor.set_data_version
 
         downstream = asyncio.create_task(self.handle_downstream(), name="downstream")
         upstream = asyncio.create_task(self.handle_upstream(), name="upstream")
@@ -348,7 +353,8 @@ class ClientSession:
             try:
                 # 会话可能随时被外部打断：先把在途的区块写入跑完，
                 # 再落盘地图/实体等附加捕获，最后生成 level.dat
-                self.chunk_extractor.data_version = self.protocol_parser.data_version
+                self.chunk_extractor.set_data_version(
+                    self.protocol_parser.data_version)
                 await self.protocol_parser.finalize_captures(
                     self.world_dir, self.chunk_extractor)
                 await self.chunk_extractor.shutdown()
@@ -392,6 +398,7 @@ class MinecraftProxy:
         max_sessions: int = 8,
         structures: bool = True,
         structures_nbt: str = "full",
+        world_layout: str = "auto",
     ):
         self.local_host = local_host
         self.local_port = local_port
@@ -405,6 +412,7 @@ class MinecraftProxy:
         self.max_sessions = max_sessions
         self.structures = structures
         self.structures_nbt = structures_nbt
+        self.world_layout = world_layout
         self.server: asyncio.Server | None = None
         self.sessions: list[ClientSession] = []
 
@@ -436,6 +444,7 @@ class MinecraftProxy:
             allow_download=self.allow_download,
             structures=self.structures,
             structures_nbt=self.structures_nbt,
+            world_layout=self.world_layout,
         )
         self.sessions.append(session)
         try:

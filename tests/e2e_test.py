@@ -23,10 +23,11 @@ import zlib
 from pathlib import Path
 
 import core.nbt as nbt
-from core.block_registry import load_registry
+from core.block_registry import PROTOCOL_DATA_VERSION, load_registry
 from core.datatypes import write_string, write_varint
 from core.logger import setup_logger
 from core.proxy import MinecraftProxy
+from core.world_layout import LAYOUT_AUTO, dimension_folder, resolve_layout
 
 registry = load_registry(770, '.')
 
@@ -332,8 +333,10 @@ async def main():
             matched = any(f == expected for f in forwarded)
             check("区块帧字节完全一致（压缩帧透明转发）", matched)
 
-        # 落盘验证
-        region = Path(tmp) / "region" / "r.0.-1.mca"   # chunk (3,-2) 与 (4,-2)
+        # 落盘验证（协议 777 = 26.3 → 26.1+ 新布局）
+        layout = resolve_layout(LAYOUT_AUTO, PROTOCOL_DATA_VERSION.get(PROTOCOL, 0))
+        region_dir = Path(tmp) / dimension_folder("minecraft:overworld", layout) / "region"
+        region = region_dir / "r.0.-1.mca"   # chunk (3,-2) 与 (4,-2)
         check("区域文件已生成", region.exists(), str(list(Path(tmp).rglob("*.mca"))))
         if region.exists():
             raw = region.read_bytes()
@@ -362,7 +365,7 @@ async def main():
                           f"got {be[0]}")
 
         # 侧信道文件
-        side = Path(tmp) / "region" / "chunk_3_-2_block_entities.json"
+        side = region_dir / "chunk_3_-2_block_entities.json"
         check("方块实体侧信道文件", side.exists(), str(list(Path(tmp).rglob("*.json"))))
 
         await proxy.shutdown()

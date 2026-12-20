@@ -23,8 +23,56 @@ from typing import Any
 from . import nbt
 from .block_registry import version_name_for_data_version
 from .logger import setup_logger
+from .world_layout import (
+    LAYOUT_AUTO,
+    LAYOUT_NEW,
+    data_dir,
+    ensure_world_dirs,
+    resolve_layout,
+    write_saved_data,
+)
 
 logger = setup_logger(__name__)
+
+# 1.21.11（4671）起游戏规则改成了注册表 id（命名空间蛇形），并放在
+# `game_rules` 复合里（26.1 起整个搬到 data/minecraft/game_rules.dat）。
+# 这里只列本程序会写的四条，其余规则由游戏补默认值。
+GAME_RULE_IDS: dict[str, str] = {
+    "doDaylightCycle": "minecraft:advance_time",
+    "doMobSpawning": "minecraft:spawn_mobs",
+    "doWeatherCycle": "minecraft:advance_weather",
+    "keepInventory": "minecraft:keep_inventory",
+}
+
+VERSION_GAME_RULE_REGISTRY_MIN = 4671
+
+
+def _game_rule_values(day_time_frozen: bool) -> dict[str, str]:
+    """本程序写的四条游戏规则（旧名 -> 值），值都是字符串。"""
+    return {
+        "doDaylightCycle": "false" if day_time_frozen else "true",
+        "doMobSpawning": "false",
+        "doWeatherCycle": "false",
+        "keepInventory": "true",
+    }
+
+
+def _game_rules_compound(day_time_frozen: bool, data_version: int) -> Any:
+    """
+    游戏规则复合。1.21.11+ 用命名空间 id 作键（注册表），更早用驼峰名。
+    """
+    values = _game_rule_values(day_time_frozen)
+    if data_version >= VERSION_GAME_RULE_REGISTRY_MIN:
+        return nbt.compound({
+            GAME_RULE_IDS[name]: nbt.String(value)
+            for name, value in values.items()
+        })
+    return nbt.compound({
+        name: nbt.String(value) for name, value in values.items()
+    })
+
+
+_DIFFICULTY_NAMES = ("peaceful", "easy", "normal", "hard")
 
 
 # --------------------------------------------------------------------------
@@ -144,21 +192,38 @@ def build_level_dat(
     difficulty: int | None = None,
     player: dict[str, Any] | None = None,
     singleplayer_uuid: str | None = None,
+    layout: str | None = None,
 ) -> bytes:
     """
     构建 level.dat 的字节内容（未压缩）。
 
-    采用 1.16+ 的结构：根标签含 `Data`，`Data` 内含 `LevelName`、
+    旧布局（≤26.0）：根标签含 `Data`，`Data` 内含 `LevelName`、
     `DataVersion`、`Version`、`SpawnX/Y/Z`、`GameType` 等必需字段，
     以及 **`WorldGenSettings`**（含 `seed` 与 `dimensions`，缺失会导致
     游戏报 `No key dimensions / No key seed` 并拒绝加载）。
     `Version.Name` 由 `data_version` 推导，保证与 `DataVersion` 一致。
+
+    新布局（26.1+）：`level.dat` 只剩一小段基础字段（难度改到
+    `difficulty_settings`，出生点改到 `spawn`，单机玩家用 `singleplayer_uuid`），
+    世界生成设置/游戏规则/天气/世界时钟都拆到 `data/minecraft/*.dat`
+    （由 `write_level_dat` 一并写出）。
 
     `time_of_day` / `game_mode` / `difficulty` 为 None 时使用默认值
     （6000 / 创造 / 简单），否则沿用服务器实际下发值。
     """
     now = last_played if last_played is not None else int(time.time() * 1000)
     game_version = version_name_for_data_version(data_version)
+    if layout is None:
+        layout = resolve_layout(LAYOUT_AUTO, data_version)
+
+    if layout == LAYOUT_NEW:
+        return _build_new_level_dat(
+            world_name=world_name, data_version=data_version,
+            spawn=(spawn_x, spawn_y, spawn_z),
+            game_version=game_version, now=now,
+            game_mode=game_mode, difficulty=difficulty,
+            singleplayer_uuid=singleplayer_uuid,
+        )
 
     data = nbt.compound({
         "DataVersion": nbt.Int(data_version),
@@ -186,13 +251,6 @@ def build_level_dat(
         "clearWeatherTime": nbt.Int(0),
         "raining": nbt.Byte(0),
         "thundering": nbt.Byte(0),
-        "GameRules": nbt.compound({
-            "doDaylightCycle": nbt.String(
-                "false" if day_time_frozen else "true"),
-            "doMobSpawning": nbt.String("false"),
-            "doWeatherCycle": nbt.String("false"),
-            "keepInventory": nbt.String("true"),
-        }),
         "DataPacks": nbt.compound({
             "Enabled": nbt.List(nbt.TAG_STRING, [nbt.String("vanilla")]),
             "Disabled": nbt.List(nbt.TAG_STRING, []),
@@ -212,6 +270,11 @@ def build_level_dat(
         # `key missing: DragonFight`（PCL/C2ME 的完整性检查读顶层键）。
         "DragonFight": _default_dragon_fight(),
     })
+    # 1.21.11+ 游戏规则改成注册表 id（命名空间蛇形），字段名也变成 game_rules
+    if data_version >= VERSION_GAME_RULE_REGISTRY_MIN:
+        data["game_rules"] = _game_rules_compound(day_time_frozen, data_version)
+    else:
+        data["GameRules"] = _game_rules_compound(day_time_frozen, data_version)
     # 单机玩家：≤26.0 是 level.dat 里的 Player 复合（优先于 playerdata 文件）；
     # 26.1+ 改成 singleplayer_uuid，指向 players/data/<uuid>.dat
     if player:
@@ -222,6 +285,76 @@ def build_level_dat(
         if ints:
             data["singleplayer_uuid"] = nbt.IntArray(ints)
 
+    return nbt.build_root({"Data": data}, "")
+
+
+def _difficulty_name(difficulty: int | None) -> str:
+    """难度数字（0 和平 / 1 简单 / 2 普通 / 3 困难）-> 26.1+ 的字符串形式。"""
+    if difficulty is None:
+        return "easy"
+    if 0 <= difficulty < len(_DIFFICULTY_NAMES):
+        return _DIFFICULTY_NAMES[difficulty]
+    return "easy"
+
+
+def _build_new_level_dat(
+    world_name: str,
+    data_version: int,
+    spawn: tuple[int, int, int],
+    game_version: str,
+    now: int,
+    game_mode: int | None,
+    difficulty: int | None,
+    singleplayer_uuid: str | None,
+) -> bytes:
+    """
+    26.1+ 的 level.dat：只保留仍留在 level.dat 的字段。
+
+    依据 minecraft.wiki《Java Edition level format》的 26.1 改版说明与
+    minecraftdocs.dev《Level data and rules》：难度进 `difficulty_settings`
+    （字符串），出生点进 `spawn`（GlobalPos + yaw/pitch），单机玩家进
+    `singleplayer_uuid`；世界生成设置/游戏规则/天气/末地龙战都搬去了
+    `data/minecraft/*.dat`（见 write_level_dat）。
+    """
+    spawn_x, spawn_y, spawn_z = spawn
+    data = nbt.compound({
+        "DataVersion": nbt.Int(data_version),
+        "Version": nbt.compound({
+            "Id": nbt.Int(data_version),
+            "Name": nbt.String(game_version),
+            "Series": nbt.String("main"),
+            "Snapshot": nbt.Byte(0),
+        }),
+        "LevelName": nbt.String(world_name),
+        "GameType": nbt.Int(1 if game_mode is None else game_mode),
+        "difficulty_settings": nbt.compound({
+            "difficulty": nbt.String(_difficulty_name(difficulty)),
+            "hardcore": nbt.Byte(0),
+            "locked": nbt.Byte(0),
+        }),
+        "spawn": nbt.compound({
+            "dimension": nbt.String("minecraft:overworld"),
+            "pos": nbt.IntArray([spawn_x, spawn_y, spawn_z]),
+            "yaw": nbt.Int(0),
+            "pitch": nbt.Int(0),
+        }),
+        "allowCommands": nbt.Byte(1),
+        "initialized": nbt.Byte(1),
+        "Time": nbt.Long(0),
+        "LastPlayed": nbt.Long(now),
+        "version": nbt.Int(19133),
+        "DataPacks": nbt.compound({
+            "Enabled": nbt.List(nbt.TAG_STRING, [nbt.String("vanilla")]),
+            "Disabled": nbt.List(nbt.TAG_STRING, []),
+        }),
+        "ServerBrands": nbt.List(nbt.TAG_STRING, [nbt.String("MinecraftProxy")]),
+        "WasModded": nbt.Byte(0),
+    })
+    if singleplayer_uuid:
+        from .player_data import uuid_ints
+        ints = uuid_ints(singleplayer_uuid)
+        if ints:
+            data["singleplayer_uuid"] = nbt.IntArray(ints)
     return nbt.build_root({"Data": data}, "")
 
 
@@ -237,16 +370,25 @@ def write_level_dat(
     difficulty: int | None = None,
     player: dict[str, Any] | None = None,
     singleplayer_uuid: str | None = None,
+    layout: str | None = None,
 ) -> bool:
     """
     把 level.dat 写入世界目录（gzip 压缩，与官方一致）。
 
     默认不覆盖已存在的文件，避免破坏用户已经修好的世界。
     spawn 为玩家最后位置：导出的世界出生在「你退出时的位置」而不是 (0,64,0)。
+
+    新布局（26.1+）还会把世界生成设置/游戏规则/天气/世界时钟拆成
+    `data/minecraft/*.dat`（同样不覆盖已有文件）。
     """
     path = Path(world_dir) / "level.dat"
+    if layout is None:
+        layout = resolve_layout(LAYOUT_AUTO, data_version)
     if path.exists() and not overwrite:
         logger.debug(f"level.dat 已存在，跳过: {path}")
+        if layout == LAYOUT_NEW:
+            _write_new_layout_data_files(
+                world_dir, data_version, time_of_day, day_time_frozen)
         return True
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -257,14 +399,73 @@ def write_level_dat(
             time_of_day=time_of_day, day_time_frozen=day_time_frozen,
             game_mode=game_mode, difficulty=difficulty,
             player=player, singleplayer_uuid=singleplayer_uuid,
+            layout=layout,
         )
         with gzip.open(path, "wb") as fh:
             fh.write(raw)
         logger.info(f"已生成 level.dat: {path}（出生点 {spawn_x},{spawn_y},{spawn_z}）")
+        if layout == LAYOUT_NEW:
+            _write_new_layout_data_files(
+                world_dir, data_version, time_of_day, day_time_frozen)
         return True
     except Exception as exc:
         logger.error(f"写入 level.dat 失败: {exc}")
         return False
+
+
+def _write_new_layout_data_files(
+    world_dir: str,
+    data_version: int,
+    time_of_day: int | None,
+    day_time_frozen: bool,
+) -> None:
+    """
+    26.1+ 从 level.dat 拆出去的那些世界级数据。
+
+    只写本程序真正知道的四份：世界生成设置、游戏规则、天气、世界时钟。
+    末地龙战（ender_dragon_fight.dat）缺省即「未击杀」初始态，与旧布局写的
+    默认值等价，不写；游商/ Boss 栏/计划事件/地图索引同样不写。
+    """
+    base = data_dir(world_dir, LAYOUT_NEW)
+    write_saved_data(
+        base / "world_gen_settings.dat",
+        {
+            "seed": nbt.Long(DEFAULT_WORLD_SEED),
+            "generate_structures": nbt.Byte(1),
+            "bonus_chest": nbt.Byte(0),
+            "dimensions": nbt.compound(_vanilla_dimensions()),
+        },
+        data_version,
+    )
+    write_saved_data(
+        base / "game_rules.dat",
+        {"game_rules": _game_rules_compound(day_time_frozen, data_version)},
+        data_version,
+    )
+    write_saved_data(
+        base / "weather.dat",
+        {
+            "raining": nbt.Byte(0),
+            "thundering": nbt.Byte(0),
+            "rain_time": nbt.Int(0),
+            "thunder_time": nbt.Int(0),
+            "clear_weather_time": nbt.Int(0),
+        },
+        data_version,
+    )
+    write_saved_data(
+        base / "world_clocks.dat",
+        {
+            "clocks": nbt.compound({
+                "minecraft:overworld": nbt.compound({
+                    "total_ticks": nbt.Long(
+                        6000 if time_of_day is None else time_of_day),
+                    "paused": nbt.Byte(0),
+                }),
+            }),
+        },
+        data_version,
+    )
 
 
 def write_session_lock(world_dir: str) -> bool:
@@ -297,14 +498,19 @@ def ensure_world_metadata(
     difficulty: int | None = None,
     player: dict[str, Any] | None = None,
     singleplayer_uuid: str | None = None,
+    layout: str | None = None,
 ) -> None:
     """确保世界目录具备 level.dat / session.lock 等最小元数据"""
+    if layout is None:
+        layout = resolve_layout(LAYOUT_AUTO, data_version)
     Path(world_dir).mkdir(parents=True, exist_ok=True)
+    ensure_world_dirs(world_dir, layout)
     write_level_dat(
         world_dir, world_name=world_name, data_version=data_version,
         spawn=spawn, time_of_day=time_of_day,
         day_time_frozen=day_time_frozen,
         game_mode=game_mode, difficulty=difficulty,
         player=player, singleplayer_uuid=singleplayer_uuid,
+        layout=layout,
     )
     write_session_lock(world_dir)

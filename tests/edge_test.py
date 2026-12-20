@@ -21,11 +21,12 @@ import zlib
 from pathlib import Path
 
 import core.nbt as nbt
-from core.block_registry import load_registry
+from core.block_registry import PROTOCOL_DATA_VERSION, load_registry
 from core.chunk_format import build_chunk_nbt, parse_chunk_data_packet
 from core.datatypes import write_string, write_varint
 from core.logger import setup_logger
 from core.proxy import MinecraftProxy
+from core.world_layout import LAYOUT_AUTO, dimension_folder, resolve_layout
 
 registry = load_registry(770, '.')
 
@@ -403,7 +404,9 @@ async def test_fragmented():
                 break
         await asyncio.sleep(0.3)
 
-        region = Path(tmp) / "region" / "r.0.0.mca"
+        layout = resolve_layout(LAYOUT_AUTO, PROTOCOL_DATA_VERSION.get(777, 0))
+        region = (Path(tmp) / dimension_folder("minecraft:overworld", layout)
+                  / "region" / "r.0.0.mca")
         check("分片大区块落盘", region.exists(), str(list(Path(tmp).rglob("*.mca"))))
 
         if region.exists() and "big" in received:

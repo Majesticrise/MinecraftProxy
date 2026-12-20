@@ -10,7 +10,6 @@ import asyncio
 import base64
 import json
 import os
-import re
 import struct
 import time
 import zlib
@@ -29,6 +28,14 @@ from .chunk_format import (
 from .containers import container_entity_id
 from .logger import setup_logger
 from .structures import merge_structures_into_root
+from .world_layout import (
+    LAYOUT_AUTO,
+    LAYOUT_OLD,
+    detect_existing_layout,
+    dimension_folder,
+    ensure_world_dirs,
+    resolve_layout,
+)
 
 logger = setup_logger(__name__)
 
@@ -43,7 +50,8 @@ MAX_TRACKED_CHUNKS = 200_000
 # 一局游戏里玩家实际打开的容器数量；超出后按 FIFO 丢弃最旧的
 MAX_CONTAINER_PATCHES = 4096
 
-# 维度名 -> 目录名。未知维度（模组）会被安全地映射到 dimension_<n>
+# 维度名 -> 旧布局目录名（保留此别名，外部（测试/审计脚本）仍在引用）。
+# 26.1+ 的新布局目录见 core/world_layout.py 的 dimension_folder()。
 KNOWN_DIMENSION_DIRS: dict[str, str] = {
     "minecraft:overworld": "",
     "minecraft:the_nether": "DIM-1",
@@ -73,35 +81,14 @@ def _get_global_lock() -> asyncio.Lock:
     return _GLOBAL_REGION_LOCK
 
 
-_UNSAFE_DIR_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
-
-
 def dimension_dir_name(dimension: Any) -> str:
     """
-    把维度标识转换为目录名。
+    把维度标识转换为**旧布局**目录名（26.0 及更早）。
 
-    支持三种输入：
-      * 维度名（"minecraft:the_nether"）
-      * 已知维度 ID（-1 / 0 / 1）
-      * 未知维度 ID（任意整数）-> "dimension_<id>"
-
-    未知维度名会做白名单化（只保留字母/数字/下划线/点/连字符），防止
-    `overworld\\..\\..\\escaped` 这类名字把文件写到世界目录之外。
+    新布局请用 `core.world_layout.dimension_folder(dimension, "new")`。
+    这里保留旧行为，供既有调用方（测试 / 审计脚本）继续使用。
     """
-    if isinstance(dimension, str):
-        if dimension in KNOWN_DIMENSION_DIRS:
-            return KNOWN_DIMENSION_DIRS[dimension]
-        safe = _UNSAFE_DIR_CHARS.sub("_", dimension.replace(":", "_"))
-        if not safe or safe in (".", "..") or ".." in safe:
-            safe = "unknown"
-        return f"dimension_{safe}"
-    if dimension == -1:
-        return "DIM-1"
-    if dimension == 1:
-        return "DIM1"
-    if dimension == 0:
-        return ""
-    return f"dimension_{dimension}"
+    return dimension_folder(dimension, LAYOUT_OLD)
 
 
 @dataclass
@@ -140,15 +127,18 @@ class AnvilWriter:
 
     COMPRESSION_ZLIB = 2
 
-    def __init__(self, world_dir: str):
+    def __init__(self, world_dir: str, layout: str = LAYOUT_OLD):
         self.world_dir = Path(world_dir)
+        # 世界目录布局（"old" ≤26.0 / "new" 26.1+）；由 ChunkExtractor 在
+        # 拿到服务端 DataVersion 后按 --world-layout 模式设置
+        self.layout = layout
         # 使用进程级共享锁：同一区域文件可能被多个会话并发写入
         self.lock = _get_global_lock()
         self.stats = RegionStats()
 
     # ------------------------------------------------------------------ 路径
     def _get_region_dir(self, dimension: Any, subdir: str = "region") -> Path:
-        path = self.world_dir / dimension_dir_name(dimension) / subdir
+        path = self.world_dir / dimension_folder(dimension, self.layout) / subdir
         # 兜底：解析后必须仍在世界目录内，否则回退到安全目录
         try:
             path.resolve().relative_to(self.world_dir.resolve())
@@ -578,10 +568,15 @@ class AnvilWriter:
 class ChunkExtractor:
     """区块提取器：把拦截到的区块写入 .mca 文件"""
 
-    def __init__(self, world_dir: str, debug: bool = False):
+    def __init__(self, world_dir: str, debug: bool = False,
+                 world_layout: str = LAYOUT_AUTO):
         self.world_dir = Path(world_dir)
         self.debug = debug
-        self.anvil_writer = AnvilWriter(world_dir)
+        # 布局模式：auto（跟随服务端 DataVersion）/ old / new
+        self.world_layout_mode = world_layout
+        # 实际布局：拿到服务端 DataVersion 后由 set_data_version() 解析
+        self.layout = LAYOUT_OLD
+        self.anvil_writer = AnvilWriter(world_dir, layout=self.layout)
         self.stats: ExtractorStats = {
             "chunks_saved": 0,
             "chunks_rewritten": 0,
@@ -624,7 +619,37 @@ class ChunkExtractor:
         self._counted_containers: set[tuple[Any, int, int, int]] = set()
         # 上个会话恢复的容器补丁数量（统计展示用）
         self.containers_restored: int = 0
+        # 布局日志只打一次（登录 + 会话收尾会各调用一次 set_data_version）
+        self._layout_announced: bool = False
         self._load_container_sidecar()
+
+    # ------------------------------------------------------------ 世界目录布局
+    def set_data_version(self, data_version: int) -> None:
+        """
+        设置服务端 DataVersion，并按 `world_layout_mode` 解析世界目录布局。
+
+        在登录阶段（第一包区块到达之前）调用，因此区块写入、地图、玩家数据、
+        level.dat 都会使用同一套布局。
+        """
+        self.data_version = data_version
+        previous = self.layout
+        self.layout = resolve_layout(self.world_layout_mode, data_version)
+        self.anvil_writer.layout = self.layout
+        if self.layout != previous or not self._layout_announced:
+            self._layout_announced = True
+            logger.info(
+                "世界目录布局: %s（服务端 DataVersion=%s，模式=%s）",
+                "新版 26.1+" if self.layout == "new" else "旧版 ≤26.0",
+                data_version, self.world_layout_mode,
+            )
+        existing = detect_existing_layout(self.world_dir)
+        if existing is not None and existing != self.layout:
+            logger.warning(
+                "世界目录 %s 里已有 %s 布局的内容，本次按 %s 布局写入；"
+                "两种布局混在一起客户端可能读不到区块，建议换一个 --world-dir",
+                self.world_dir, existing, self.layout,
+            )
+        ensure_world_dirs(self.world_dir, self.layout)
 
     # ------------------------------------------------------------ 容器跨会话
     def _container_sidecar_path(self) -> Path:
@@ -1241,6 +1266,7 @@ class ChunkExtractor:
                 world_name=self.world_dir.name or "downloaded_world",
                 data_version=self.data_version,
                 spawn=self.spawn,
+                layout=self.layout,
                 **self.world_state,
             )
         if self.containers_captured:
