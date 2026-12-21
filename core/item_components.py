@@ -27,6 +27,7 @@ VERSION_ENCHANTMENTS_FLAT_MIN = 4325
 # 线上组件类型 -> 磁盘组件名（只列形状一一对应、且各版本稳定的）
 _SIMPLE_COMPONENTS = {
     "damage": "minecraft:damage",
+    "map_id": "minecraft:map_id",
     "max_damage": "minecraft:max_damage",
     "repair_cost": "minecraft:repair_cost",
     "rarity": "minecraft:rarity",
@@ -35,24 +36,7 @@ _SIMPLE_COMPONENTS = {
     "lore": "minecraft:lore",
 }
 
-# 附魔注册表：配置阶段的 Registry Data（minecraft:enchantment）按顺序下发，
-# 列表下标就是线上组件里的 id。没抓到时附魔组件整体放弃（写不出名字）。
-_enchantment_names: list[str] = []
-
-
-def set_enchantment_names(names: list[str]) -> None:
-    """记录附魔注册表名表（下标 = 线上 id）"""
-    global _enchantment_names
-    _enchantment_names = list(names)
-
-
-def enchantment_name(index: int) -> str | None:
-    if 0 <= index < len(_enchantment_names):
-        return _enchantment_names[index]
-    return None
-
-
-def _enchantment_levels(data: Any) -> dict[str, Any] | None:
+def _enchantment_levels(data: Any, names: tuple[str, ...]) -> dict[str, Any] | None:
     """线上 enchantments 组件 -> 磁盘 {levels: {名字: 等级}}；不可靠时返回 None"""
     if not isinstance(data, dict):
         return None
@@ -67,14 +51,13 @@ def _enchantment_levels(data: Any) -> dict[str, Any] | None:
         level = entry.get("level")
         if not isinstance(index, int) or not isinstance(level, int):
             return None
-        name = enchantment_name(index)
-        if name is None:
+        if not 0 <= index < len(names):
             return None          # 注册表没抓到：整个组件放弃
-        levels[name] = nbt.Int(level)
+        levels[names[index]] = nbt.Int(level)
     return levels or None
 
 
-def convert_components(components: Any) -> dict[str, Any]:
+def convert_components(components: Any, enchantment_names: tuple[str, ...] = ()) -> dict[str, Any]:
     """线上 Slot 组件列表 -> 磁盘组件复合（白名单之外的全部丢弃）。
 
     `custom_data` 由调用方处理（它要继续走旧的 `tag` 路径，见 slot_to_item）。
@@ -96,7 +79,7 @@ def convert_components(components: Any) -> dict[str, Any]:
                 disk[disk_name] = converted
             continue
         if ctype in ("enchantments", "stored_enchantments"):
-            levels = _enchantment_levels(data)
+            levels = _enchantment_levels(data, enchantment_names)
             if levels:
                 disk[f"minecraft:{ctype}"] = nbt.compound({
                     "levels": nbt.compound(levels)})
@@ -108,7 +91,7 @@ def convert_components(components: Any) -> dict[str, Any]:
 
 
 def _simple_value(ctype: str, data: Any) -> Any:
-    if ctype in ("damage", "max_damage", "repair_cost"):
+    if ctype in ("damage", "max_damage", "repair_cost", "map_id"):
         if isinstance(data, bool) or not isinstance(data, int):
             return None
         return nbt.Int(data)

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import core.nbt as nbt
 from core.block_registry import PROTOCOL_DATA_VERSION, load_registry
-from core.chunk_format import build_chunk_nbt, parse_chunk_data_packet
+from core.chunk_format import _unpack_values, build_chunk_nbt, parse_chunk_data_packet
 from core.datatypes import write_string, write_varint
 from core.logger import setup_logger
 from core.proxy import MinecraftProxy
@@ -63,7 +63,7 @@ def test_direct_palette():
     data = bytearray()
     data += struct.pack(">h", 4096) + struct.pack(">h", 0)
     data += bytes([15])                     # 直接调色板
-    for lv in pack_bits([(i * 7) & 0x7FFF for i in range(4096)], 15):
+    for lv in pack_bits([(0, 1, 7)[i % 3] for i in range(4096)], 15):
         data += struct.pack(">Q", lv)
     data += bytes([0]) + write_varint(3)     # 单一生物群系
     data += struct.pack(">h", -1) * 23
@@ -80,17 +80,18 @@ def test_direct_palette():
         check("直接模式无 palette", sec.block_palette is None,
               f"got {type(sec.block_palette)}")
         check("首值正确", sec.block_states[0] == 0)
-        check("次值正确", sec.block_states[1] == 7)
+        check("次值正确", sec.block_states[1] == 1)
 
         raw = build_chunk_nbt(parsed, registry, data_version=4325)
         root, end = nbt.parse_named_tag(raw, 0)
         check("NBT 可解析", end == len(raw))
         sec0 = root["sections"][0]
         bs = sec0["block_states"]
-        check("直接模式保留无 palette", "palette" not in bs,
-              f"keys={list(bs.keys())}")
-        check("数据长度按 15bit 计算", len(bs["data"]) == 1024,
-              f"got {len(bs['data'])}")
+        check("存档采用 4 bit 本地调色板", len(bs["palette"]) == 3 and len(bs["data"]) == 256)
+        indices = _unpack_values(bs["data"], 4, 4096)
+        expected = [registry.name_for(v).name for v in sec.block_states]
+        check("直接方块状态经过落盘仍逐格一致",
+              [bs["palette"][i]["Name"] for i in indices] == expected)
 
 
 # ------------------------------------------------------------------- 光照

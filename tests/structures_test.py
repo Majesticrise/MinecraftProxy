@@ -36,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import core.nbt as nbt
 from core import structures as S
 from core.block_registry import load_registry
-from core.chunk_extractor import ChunkExtractor
+from core.chunk_extractor import AnvilWriter, ChunkExtractor
 from core.chunk_format import ChunkSection, ParsedChunk
 from core.protocol import ProtocolParser
 
@@ -1182,6 +1182,11 @@ def test_cross_session() -> None:
         check("重复识别不产生新条目",
               again.get("merge_stats", {}).get("emitted") == 0,
               str(again.get("merge_stats")))
+        raw = asyncio.run(AnvilWriter(tmp).read_chunk(3, -2, "minecraft:overworld"))
+        root, _ = nbt.parse_named_tag(raw) if raw else ({}, 0)
+        structures = root.get("structures", {})
+        check("重复地形写入保留已落盘结构起点和引用",
+              bool(structures.get("starts")) and bool(structures.get("References")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

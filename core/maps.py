@@ -68,12 +68,12 @@ class MapCollector:
                     if buf.read_bool():  # displayName 可选 NBT
                         _skip_optional_nbt(buf)
 
-            columns = buf.read_byte()
-            if columns <= 0:
+            columns = buf.read_ubyte()
+            if columns == 0:
                 return buf.at_end()
-            rows = buf.read_byte()
-            x0 = buf.read_byte()
-            y0 = buf.read_byte()
+            rows = buf.read_ubyte()
+            x0 = buf.read_ubyte()
+            y0 = buf.read_ubyte()
             data_len = buf.read_varint()
             if not (0 < data_len <= MAP_SIZE * MAP_SIZE):
                 return False
@@ -81,12 +81,9 @@ class MapCollector:
             if not buf.at_end():
                 return False
 
-            # 网络坐标是有符号 byte（-128..127）
-            x0 &= 0xFF
-            y0 &= 0xFF
-            if x0 + columns > MAP_SIZE or y0 + rows > MAP_SIZE:
+            if rows == 0 or x0 + columns > MAP_SIZE or y0 + rows > MAP_SIZE:
                 return False
-            if len(data) < columns * rows:
+            if len(data) != columns * rows:
                 return False
 
             canvas = self._canvas(map_id)

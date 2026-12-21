@@ -656,17 +656,17 @@ def test_item_components():
     """1.20.5+ 物品组件：白名单迁移 + 磁盘形状分流"""
     from core.item_components import (
         convert_components,
-        set_enchantment_names,
         to_disk_item,
     )
     from core.protocol_json import slot_to_item
 
-    set_enchantment_names(["minecraft:sharpness", "minecraft:unbreaking"])
+    enchantments = ("minecraft:sharpness", "minecraft:unbreaking")
     slot = {
         "itemCount": 1,
         "itemId": 2,
         "components": [
             {"type": "damage", "data": 5},
+            {"type": "map_id", "data": 313},
             {"type": "max_damage", "data": 1561},
             {"type": "repair_cost", "data": 3},
             {"type": "rarity", "data": "rare"},
@@ -678,10 +678,11 @@ def test_item_components():
             {"type": "unknown_component", "data": 1},
         ],
     }
-    item = slot_to_item(slot, ITEM_NAMES)
+    item = slot_to_item(slot, ITEM_NAMES, enchantments)
     check(item is not None and "components" in item, "组件暂存到内部结构")
     comps = item["components"]
     check(int(comps["minecraft:damage"]) == 5, "damage -> minecraft:damage")
+    check(comps["minecraft:map_id"] == nbt.Int(313), "地图编号组件保留")
     check(int(comps["minecraft:max_damage"]) == 1561, "max_damage")
     check(str(comps["minecraft:rarity"]) == "rare", "rarity")
     check(str(comps["minecraft:custom_name"]["text"]) == "我的剑", "custom_name")
@@ -699,7 +700,6 @@ def test_item_components():
           "旧版本仍是 Count/tag")
 
     # 没有附魔注册表：整个附魔组件放弃（不写错名字）
-    set_enchantment_names([])
     empty = convert_components([{"type": "enchantments", "data": {
         "enchantments": [{"id": 0, "level": 3}]}}])
     check("minecraft:enchantments" not in empty, "无注册表时不写附魔")
@@ -878,12 +878,85 @@ def test_doctor():
     check("环境就绪" in out or "失败" in out, "doctor 有可读输出")
 
 
+def test_java_nbt_strings():
+    text = "A\x00中😀\U0010ffff"
+    # Oracle JDK 25 的 DataOutputStream.writeUTF 产生的字节。
+    java_string = bytes.fromhex("001241c080e4b8adeda0bdedb880edafbfedbfbf")
+    tag = b"\x08" + java_string + java_string
+    check(nbt.serialize_named_tag(text, nbt.String(text)) == tag, "NBT 名和值与 Java writeUTF 字节一致")
+    value, end = nbt.parse_named_tag(tag)
+    check(value == text and end == len(tag), "NBT Modified UTF-8 解码保留 Unicode")
+    raw = text.encode("utf-8")
+    value, _ = nbt.parse_named_tag(b"\x08\x00\x00" + struct.pack(">H", len(raw)) + raw)
+    check(value == text, "兼容旧导出的普通 UTF-8")
+    try:
+        nbt.serialize_anonymous_tag(nbt.String("😀" * 12000))
+    except nbt.NbtError:
+        check(True, "按 Modified UTF-8 字节数检查 65535 上限")
+    else:
+        check(False, "按 Modified UTF-8 字节数检查 65535 上限")
+
+
+def test_map_full_size():
+    collector = MapCollector()
+    header = write_varint(57) + bytes([0, 1, 0])
+    def update(w, h, x, y, data):
+        return collector.on_map_data(header + bytes([w, h, x, y]) + write_varint(len(data)) + data)
+    check(update(128, 128, 0, 0, b"\x01" * 16384), "128×128 整张地图可写")
+    check(update(128, 1, 0, 127, b"\x02" * 128), "128 像素宽的地图更新")
+    check(update(1, 128, 127, 0, b"\x03" * 128), "128 像素高的地图更新")
+    check(collector.on_map_data(header + b"\x00") and not update(4, 0, 0, 0, b"\x00"),
+          "零宽是无图块，零高数据被拒绝")
+    canvas = collector._canvases[57]
+    check(canvas[0] == 1 and canvas[127] == 3 and canvas[-128] == 2 and canvas[-1] == 3,
+          "大尺寸更新按实际行列正确落位")
+
+
+def test_entity_negative_sections():
+    import zlib
+
+    from core.entities import EntityRecord
+    tracker = EntityTracker()
+    expected = {(-1, -2): (-0.25, 64.0, -16.25), (-1, 1): (-16.0, 64.0, 16.0)}
+    for eid, pos in enumerate(expected.values()):
+        record = EntityRecord("minecraft:cow", eid.to_bytes(16, "big"), *pos, 0, 0)
+        tracker._entities[eid] = ("minecraft:overworld", record)
+    captured = {}
+    async def save(compressed, cx, cz, dimension):
+        root, _ = nbt.parse_named_tag(zlib.decompress(compressed))
+        captured[(cx, cz)] = tuple(root["Entities"][0]["Pos"])
+        return root["Position"] == [cx, cz]
+    count = asyncio.run(tracker.flush(".", 4556, save))
+    check(count == 2 and captured == expected, "负小数按 floor 分区且保留原始坐标")
+
+
+def test_enchantment_session_isolation():
+    from core.datatypes import write_string
+    from core.protocol_json import slot_to_item
+    sessions = [ProtocolParser(allow_download=False) for _ in range(3)]
+    for parser, name in zip(sessions, ("example:first", "example:second"), strict=False):
+        parser.protocol_version = 774
+        parser._on_registry_data(write_string("minecraft:enchantment") + b"\x01"
+                                 + write_string(name) + b"\x00")
+    slot = {"itemCount": 1, "itemId": 2, "components": [{"type": "enchantments",
+            "data": {"enchantments": [{"id": 0, "level": 2}]}}]}
+    names = [(slot_to_item(slot, ITEM_NAMES, p.enchantment_names) or {}).get("components", {})
+             for p in sessions]
+    check(list(names[0]["minecraft:enchantments"]["levels"]) == ["example:first"]
+          and list(names[1]["minecraft:enchantments"]["levels"]) == ["example:second"]
+          and names[2] == {}, "多个会话的同一个附魔 ID 不串表")
+
+
 def main() -> int:
     test_window_items_parsing()
     asyncio.run(test_container_merge_pending())
     asyncio.run(test_container_patch_after_save())
     test_block_entity_update_merge()
     test_maps()
+    test_java_nbt_strings()
+    test_map_full_size()
+    test_entity_negative_sections()
+    test_enchantment_session_isolation()
     test_entities()
     test_entity_metadata_details()
     test_entity_cross_session_merge()

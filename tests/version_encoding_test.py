@@ -29,10 +29,12 @@
 import os
 import struct
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.nbt as nbt
+from core.biome_registry import BiomeRegistry
 from core.chunk_format import (
     BLOCK_ENTITY_ANON_MIN_PROTOCOL,
     HEIGHTMAP_ANON_MIN_PROTOCOL,
@@ -40,15 +42,22 @@ from core.chunk_format import (
     TRUST_EDGES_MAX_PROTOCOL,
     ChunkSection,
     ParsedChunk,
+    _unpack_values,
     apply_biome_override,
+    apply_light_update,
+    build_chunk_nbt,
     parse_block_entity_data_packet,
     parse_caves_chunk_data_packet,
     parse_chunk_biomes,
+    parse_chunk_data_packet,
     parse_flattened_chunk_data_packet,
     parse_update_light_packet,
     patch_chunk_root_biomes,
+    patch_chunk_root_light,
+    section_biome_ids,
 )
 from core.datatypes import write_varint
+from core.protocol import ProtocolParser
 
 PASS = 0
 FAIL = 0
@@ -75,9 +84,12 @@ def _anon(value):
     return nbt.serialize_anonymous_tag(value)
 
 
-def build_caves_payload(proto, *, trust_edges, anon_heightmap, anon_block_entity):
-    """按 1.18 ~ 1.21.4 的真实布局构造区块包"""
-    data = struct.pack(">h", -1) * 24        # 24 个空节
+def build_caves_payload(proto, *, trust_edges, anon_heightmap, anon_block_entity,
+                        section_data=None):
+    """按 1.18 ~ 1.21.4 的布局构造区块包。"""
+    if section_data is None:
+        section_data = b"\x00\x00\x00\x00\x00\x00\x01\x00" * 24  # 全空气，群系 1
+    data = section_data
     p = bytearray()
     p += struct.pack(">i", 0) + struct.pack(">i", 0)
 
@@ -289,25 +301,81 @@ def test_tile_entity_packet():
     check("无 NBT 时 nbt 为 None", r is not None and r["nbt"] is None)
 
 
+def _single(value, has_prefix):
+    return b"\x00" + write_varint(value) + (b"\x00" if has_prefix else b"")
+
+
+def test_chunk_palettes():
+    def section_data(has_prefix):
+        # 单值空气后紧跟间接群系调色板，后续节含不同的单值群系。
+        biomes = b"\x01\x02\x04\x09" + (b"\x01" if has_prefix else b"")
+        biomes += struct.pack(">Q", 0xAAAAAAAAAAAAAAAA)
+        return (b"\x00\x00" + _single(0, has_prefix) + biomes
+                + b"".join(b"\x00\x00" + _single(0, has_prefix)
+                           + _single(5 + i % 3, has_prefix) for i in range(23)))
+
+    old_payload = build_caves_payload(763, trust_edges=False, anon_heightmap=False,
+                                      anon_block_entity=False, section_data=section_data(True))
+    data = section_data(False)
+    new_payload = struct.pack(">ii", 0, 0) + b"\x00" + write_varint(len(data)) + data + b"\x00" * 7
+    for label, chunk in (
+        ("协议 763 带长度", parse_caves_chunk_data_packet(old_payload, protocol_version=763)),
+        ("新版无长度", parse_chunk_data_packet(new_payload, has_fluid_count=False)),
+    ):
+        check(f"{label}: 24 节，最低节 -4", chunk is not None
+              and chunk.section_count == 24 and chunk.min_section_y == -4)
+        if chunk is not None and len(chunk.sections) == 24:
+            first = chunk.sections[0]
+            check(f"{label}: 空气方块值正确", first.block_states == [0] * 4096)
+            check(f"{label}: 间接群系调色板与索引正确",
+                  first.biome_palette == [4, 9] and first.biomes == [0, 1] * 32)
+            check(f"{label}: 后续节的单值群系未错位",
+                  [s.biome_single for s in chunk.sections[1:]] == [5 + i % 3 for i in range(23)])
+
+
+def test_chunk_diagnostics():
+    # 在首节的单值方块容器写入非法长度，剩余数据不足以匹配其他布局。
+    bad_section = b"\x00\x00\x00\x00\x7f\xff\xff"
+    payload = build_caves_payload(763, trust_edges=False, anon_heightmap=False,
+                                  anon_block_entity=False, section_data=bad_section)
+    for debug in (True, False):
+        parser = ProtocolParser(debug=debug, allow_download=False)
+        parser.protocol_version = 763
+        with patch("core.protocol.logger") as logger:
+            for _ in range(2):
+                parser._on_chunk_data_and_update_light(payload)
+            if debug:
+                check("debug 每次失败都记录，含节索引、偏移与原因", logger.debug.call_count == 2
+                      and all("阶段=节解码" in call.args[0] and "节索引=0" in call.args[0]
+                              and "偏移=" in call.args[0] and "长度应为 0" in call.args[0]
+                              for call in logger.debug.call_args_list))
+                parser._on_chunk_data_and_update_light(b"")
+                check("截断的区块头有诊断", "阶段=头部 包偏移=0" in logger.debug.call_args.args[0])
+                parser._on_chunk_data_and_update_light(payload[:-1])
+                check("截断的光照有诊断", "阶段=光照" in logger.debug.call_args.args[0])
+                check("debug 不另外报警", logger.warning.call_count == 0)
+            else:
+                check("普通模式每会话只报警一次", logger.warning.call_count == 1
+                      and "阶段=" not in logger.warning.call_args.args[0])
+
+
 def test_chunk_biomes():
     """Chunk Biomes（1.19.4+）：解析 + 覆盖到内存区块 + 覆盖到磁盘区块"""
-    # 单值调色板：bits=0 + VarInt 值；两节，id 分别 42 / 7
-    blob = b"\x00" + write_varint(42) + b"\x00" + write_varint(7)
-    packed = (3 << 32) | 5          # chunk (3, 5)
-    payload = (write_varint(1) + struct.pack(">q", packed)
-               + write_varint(len(blob)) + blob)
-    parsed = parse_chunk_biomes(payload, 2, has_data_length=False)
-    check("Chunk Biomes 解析成功", parsed is not None)
-    if parsed:
-        cx, cz, sections = parsed[0]
-        check("区块坐标", (cx, cz) == (3, 5))
-        check("两节群系", len(sections) == 2)
-        check("每节 64 个值", all(len(s) == 64 for s in sections))
-        check("值正确", sections[0][0] == 42 and sections[1][0] == 7)
+    def packet(blob):
+        packed = (-5 << 32) | 3  # chunk (3, -5)
+        return write_varint(1) + struct.pack(">q", packed) + write_varint(len(blob)) + blob
 
+    for has_prefix in (True, False):
+        blob = _single(42, has_prefix) + _single(7, has_prefix)
+        parsed = parse_chunk_biomes(packet(blob), 2, has_data_length=has_prefix)
+        check(f"Chunk Biomes 值正确 (长度前缀={has_prefix})",
+              parsed == [(3, -5, [[42] * 64, [7] * 64])])
+        check("拒绝截断容器", parse_chunk_biomes(packet(blob[:-1]), 2, has_prefix) is None)
+        check("拒绝群系段尾部多余字节", parse_chunk_biomes(packet(blob + b"\x00"), 2, has_prefix) is None)
+
+    bad_length = _single(42, True)[:-1] + b"\x01" + _single(7, True)
+    check("拒绝非零的单值调色板长度", parse_chunk_biomes(packet(bad_length), 2) is None)
     check("空负载不崩", parse_chunk_biomes(b"", 2) is None)
-    check("截断负载不崩", parse_chunk_biomes(payload[:-3], 2,
-                                            has_data_length=False) is None)
 
     # 内存覆盖
     section = ChunkSection(block_count=0, fluid_count=0, block_states=[],
@@ -327,6 +395,53 @@ def test_chunk_biomes():
     check("磁盘调色板是 List", isinstance(palette, list) and len(palette) == 1)
     check("磁盘调色板是字符串", isinstance(palette[0], str))
 
+    indirect = b"\x01\x02" + write_varint(42) + write_varint(7) + struct.pack(">Q", 0xAAAAAAAAAAAAAAAA)
+    direct_ids = [42, 7] * 32
+    direct_longs = [sum(value << (9 * i) for i, value in enumerate(direct_ids[j:j + 7]))
+                    for j in range(0, 64, 7)]
+    direct = b"\x09" + b"".join(struct.pack(">Q", v) for v in direct_longs)
+    result = parse_chunk_biomes(packet(indirect + direct), 2, has_data_length=False)
+    check("解包间接及 9 bit 直接群系", result == [(3, -5, [direct_ids, direct_ids])])
+    invalid = b"\x01\x01\x07" + struct.pack(">Q", 1)
+    check("拒绝间接群系索引超界", parse_chunk_biomes(packet(invalid), 1, False) is None)
+    biome_registry = BiomeRegistry()
+    biome_registry.set_names([f"example:biome_{i}" for i in range(64)])
+    empty = ChunkSection(block_count=-1, fluid_count=0, block_states=[], biomes=[])
+    chunk.sections = [empty]
+    check("空节可更新群系", apply_biome_override(chunk, [direct_ids]) == 1)
+    check("比较群系 ID 而非索引", section_biome_ids(empty) == direct_ids
+          and apply_biome_override(chunk, [direct_ids]) == 0)
+    exported, _ = nbt.parse_named_tag(build_chunk_nbt(chunk, None, biome_registry=biome_registry))
+    patch_chunk_root_biomes(root, [direct_ids], biome_registry, min_section_y=0)
+    for tag in (root["sections"][0], exported["sections"][0]):
+        biomes = tag["biomes"]
+        names = [biomes["palette"][i] for i in _unpack_values(biomes["data"], 1, 64)]
+        check("本地调色板逐格解析到正确群系", names == [f"example:biome_{i}" for i in direct_ids])
+    section.biome_single = None
+    section.biome_palette = None
+    section.biome_bits = 9
+    section.biomes = direct_ids
+    chunk.sections = [section]
+    exported, _ = nbt.parse_named_tag(build_chunk_nbt(chunk, None, biome_registry=biome_registry))
+    check("直接群系导出本地调色板",
+          exported["sections"][0]["biomes"]["palette"] == ["example:biome_42", "example:biome_7"])
+
+
+def test_light_mask_rank():
+    zero, below, first, third = (bytes([i]) * 2048 for i in range(4))
+    light = {"sky_light_mask": [0b1011], "sky_light": [below, first, third],
+             "empty_block_light_mask": [0b1000], "empty_sky_light_mask": [0b0100]}
+    sections = [ChunkSection(-1, 0, [], [], sky_light=below, block_light=below)
+                for _ in range(4)]
+    apply_light_update(sections, light)
+    check("内存光照跳过边界并执行清零", [s.sky_light for s in sections]
+          == [first, zero, third, below] and sections[2].block_light == zero)
+    root = {"yPos": -4, "sections": [{"Y": -2}, {"Y": -1, "SkyLight": below}, {"Y": -3}]}
+    check("磁盘乱序缺节仍按整掩码排名", patch_chunk_root_light(root, light)
+          and root["sections"][0] == {"Y": -2, "SkyLight": third, "BlockLight": zero}
+          and root["sections"][1]["SkyLight"] == below
+          and root["sections"][2]["SkyLight"] == zero)
+
 
 def main():
     print("=" * 72)
@@ -337,7 +452,10 @@ def main():
     test_block_entity_encoding()
     test_heightmap_enum()
     test_tile_entity_packet()
+    test_chunk_palettes()
+    test_chunk_diagnostics()
     test_chunk_biomes()
+    test_light_mask_rank()
     print("\n" + "=" * 72)
     print(f"  结果: {PASS} 通过, {FAIL} 失败")
     print("=" * 72)

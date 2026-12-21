@@ -311,6 +311,7 @@ async def _run_mirror(args) -> int:
     installed_signals = install_signal_handlers(loop, _request_stop)
     server_task = asyncio.create_task(server.run(), name="mirror")
     stop_task = asyncio.create_task(stop_event.wait(), name="stop-waiter")
+    shutdown_done = False
 
     try:
         done, _ = await asyncio.wait(
@@ -318,7 +319,9 @@ async def _run_mirror(args) -> int:
             return_when=asyncio.FIRST_COMPLETED,
         )
         if stop_task in done and not server_task.done():
-            server_task.cancel()
+            # serve_forever 的取消可能等待活跃连接，先关闭会话。
+            await server.shutdown()
+            shutdown_done = True
         for task in (server_task, stop_task):
             if not task.done():
                 task.cancel()
@@ -337,7 +340,14 @@ async def _run_mirror(args) -> int:
         return 1
     finally:
         remove_signal_handlers(loop, installed_signals)
-        await server.shutdown()
+        try:
+            if not shutdown_done:
+                await server.shutdown()
+        finally:
+            for task in (server_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(server_task, stop_task, return_exceptions=True)
         logger.info("镜像模式已退出")
     return 0
 
@@ -482,6 +492,7 @@ async def run(argv=None):
 
     proxy_task = asyncio.create_task(proxy.run(), name="proxy")
     stop_task = asyncio.create_task(stop_event.wait(), name="stop-waiter")
+    shutdown_done = False
 
     try:
         done, _ = await asyncio.wait(
@@ -489,7 +500,9 @@ async def run(argv=None):
             return_when=asyncio.FIRST_COMPLETED,
         )
         if stop_task in done and not proxy_task.done():
-            proxy_task.cancel()
+            # serve_forever 的取消可能等待活跃连接，先关闭会话。
+            await proxy.shutdown()
+            shutdown_done = True
         for task in (proxy_task, stop_task):
             if not task.done():
                 task.cancel()
@@ -509,7 +522,14 @@ async def run(argv=None):
         return 1
     finally:
         remove_signal_handlers(loop, installed_signals)
-        await proxy.shutdown()
+        try:
+            if not shutdown_done:
+                await proxy.shutdown()
+        finally:
+            for task in (proxy_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(proxy_task, stop_task, return_exceptions=True)
         logger.info("代理已关闭")
     return 0
 

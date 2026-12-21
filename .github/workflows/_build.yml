@@ -16,12 +16,19 @@ jobs:
   exe:
     name: Windows exe（onedir）
     runs-on: windows-latest
+    needs: agent
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: 下载本次构建的 agent jar
+        uses: actions/download-artifact@v4
+        with:
+          name: mc-mirror-agent
+          path: agent
 
       - name: 安装构建依赖
         run: pip install -r requirements-build.txt
@@ -40,6 +47,7 @@ jobs:
           path: |
             dist/MinecraftProxy-*.zip
             dist/MinecraftProxy/VERSION.txt
+          if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 
   agent:
@@ -59,9 +67,13 @@ jobs:
       - name: 校验 jar 内容
         run: |
           set -euo pipefail
-          jar tf agent/mc-mirror-agent.jar | grep -q 'mcproxy/MirrorAgent.class'
-          jar tf agent/mc-mirror-agent.jar | grep -q 'net/bytebuddy/'
-          unzip -p agent/mc-mirror-agent.jar META-INF/MANIFEST.MF | grep -q 'Premain-Class: mcproxy.MirrorAgent'
+          contents=$(jar tf agent/mc-mirror-agent.jar)
+          manifest=$(unzip -p agent/mc-mirror-agent.jar META-INF/MANIFEST.MF | tr -d '\r')
+          grep -qx 'mcproxy/MirrorAgent.class' <<< "$contents"
+          grep -q '^net/bytebuddy/' <<< "$contents"
+          grep -q '^META-INF/versions/' <<< "$contents"
+          grep -qx 'Premain-Class: mcproxy.MirrorAgent' <<< "$manifest"
+          grep -qx 'Multi-Release: true' <<< "$manifest"
           echo "jar 校验通过"
 
       - name: 上传 agent 产物
@@ -69,4 +81,5 @@ jobs:
         with:
           name: mc-mirror-agent
           path: agent/mc-mirror-agent.jar
+          if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}

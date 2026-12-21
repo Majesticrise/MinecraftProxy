@@ -45,6 +45,7 @@ class WindowContent:
     """一次 Window Items 的解析结果（物品已转成 Anvil Items 结构）"""
     window_id: int
     items: list[dict[str, Any]] = field(default_factory=list)
+    slot_count: int = 0
 
 
 def parse_window_items(
@@ -52,6 +53,7 @@ def parse_window_items(
     protocol_version: int | None,
     item_names: dict[int, str],
     evaluator: Any = None,
+    enchantment_names: tuple[str, ...] = (),
 ) -> WindowContent | None:
     """
     解析 Window Items 包；结构不符或版本不支持时返回 None（不抛异常）。
@@ -62,7 +64,7 @@ def parse_window_items(
       以「精确消费全部字节」为准——与区块包的自适应是同一思路。
     """
     if evaluator is not None and evaluator.has_type("packet_window_items"):
-        content = _parse_window_items_evaluated(payload, item_names, evaluator)
+        content = _parse_window_items_evaluated(payload, item_names, evaluator, enchantment_names)
         if content is not None:
             return content
         # 求值器失败（类型树偏差 / 模组服）：回退内置风格（766+ 组件格式
@@ -79,7 +81,7 @@ def parse_window_items(
     return None
 
 
-def _parse_window_items_evaluated(payload, item_names, evaluator) -> WindowContent | None:
+def _parse_window_items_evaluated(payload, item_names, evaluator, enchantment_names) -> WindowContent | None:
     try:
         buf = PacketBuffer(payload)
         value = evaluator.read_by_name(buf, "packet_window_items")
@@ -92,13 +94,13 @@ def _parse_window_items_evaluated(payload, item_names, evaluator) -> WindowConte
         items: list[dict[str, Any]] = []
         from .protocol_json import slot_to_item
         for slot_index, raw in enumerate(raw_items):
-            entry = slot_to_item(raw, item_names)
+            entry = slot_to_item(raw, item_names, enchantment_names)
             if entry is None:
                 return None      # 结构不认识：整包放弃，绝不产生错位数据
             if entry:
                 entry["Slot"] = nbt.Byte(slot_index)
                 items.append(entry)
-        return WindowContent(window_id=window_id, items=items)
+        return WindowContent(window_id=window_id, items=items, slot_count=len(raw_items))
     except Exception:
         return None
 
@@ -123,6 +125,7 @@ def parse_trade_list(
     payload: bytes,
     item_names: dict[int, str],
     evaluator: Any = None,
+    enchantment_names: tuple[str, ...] = (),
 ) -> TradeList | None:
     """解析 Trade List（村民交易）。
 
@@ -157,8 +160,8 @@ def parse_trade_list(
                 "itemCount": input1.get("itemCount"),
                 "itemId": input1.get("itemId"),
                 "components": input1.get("components"),
-            }, item_names)
-            sell = slot_to_item(raw.get("outputItem"), item_names)
+            }, item_names, enchantment_names)
+            sell = slot_to_item(raw.get("outputItem"), item_names, enchantment_names)
             if not buy or not sell:
                 continue      # 结构不认识的条目整条跳过，不写半个交易
             buy_b = None
@@ -168,7 +171,7 @@ def parse_trade_list(
                     "itemCount": input2.get("itemCount"),
                     "itemId": input2.get("itemId"),
                     "components": input2.get("components"),
-                }, item_names)
+                }, item_names, enchantment_names)
             max_uses = int(raw.get("maximumNbTradeUses", 0) or 0)
             uses = int(raw.get("nbTradeUses", 0) or 0)
             if raw.get("tradeDisabled"):
@@ -202,6 +205,7 @@ def parse_set_slot(
     protocol_version: int | None,
     item_names: dict[int, str],
     evaluator: Any = None,
+    enchantment_names: tuple[str, ...] = (),
 ) -> tuple[int, int, dict[str, Any] | None] | None:
     """
     解析 Set Slot 包，返回 (window_id, slot_index, item)。
@@ -218,7 +222,7 @@ def parse_set_slot(
             if not (0 <= slot_index < MAX_SLOTS):
                 return None
             from .protocol_json import slot_to_item
-            item = slot_to_item(value.get("item"), item_names)
+            item = slot_to_item(value.get("item"), item_names, enchantment_names)
             if item is None:
                 return None
             return int(value.get("windowId", -1)), slot_index, item
@@ -296,7 +300,7 @@ def _parse_with_style(payload, protocol_version, item_names,
             if slot:
                 slot["Slot"] = nbt.Byte(slot_index)
                 items.append(slot)
-        return WindowContent(window_id=window_id, items=items)
+        return WindowContent(window_id=window_id, items=items, slot_count=count)
     except Exception:
         return None
 

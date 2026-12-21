@@ -7,6 +7,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   guard:
     name: 校验 tag 与版本号一致
@@ -41,6 +45,8 @@ jobs:
     needs: [guard, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -56,13 +62,4 @@ jobs:
           mkdir -p dist
           cp artifacts/MinecraftProxy-win64/*.zip dist/
           cp artifacts/mc-mirror-agent/mc-mirror-agent.jar dist/
-          # 重打标签/重跑时先清理同名 Release（默认不删 tag），保证可重入
-          gh release delete "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --yes || true
-          gh release create "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "MinecraftProxy ${GITHUB_REF_NAME}" \
-            --generate-notes \
-            --verify-tag \
-            dist/*.zip dist/mc-mirror-agent.jar
+          bash tools/publish_release.sh dist/*.zip dist/mc-mirror-agent.jar

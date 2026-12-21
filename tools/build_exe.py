@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -102,10 +103,6 @@ def _run_pyinstaller() -> None:
 
 def _copy_agent() -> None:
     target = DIST / APP_NAME / "agent" / AGENT_JAR.name
-    if not AGENT_JAR.is_file():
-        print("  [警告] 未找到 agent/mc-mirror-agent.jar，跳过（镜像模式将不可用）")
-        print("         构建: cd agent && build.bat（或 bash build.sh）")
-        return
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(AGENT_JAR, target)
     print(f"  已复制 {target.relative_to(ROOT)}（{target.stat().st_size // 1024} KB）")
@@ -125,6 +122,15 @@ def _make_zip(version: str) -> Path:
     target = DIST / f"{APP_NAME}-{version}-win64"
     archive = shutil.make_archive(str(target), "zip", root_dir=str(DIST), base_dir=APP_NAME)
     return Path(archive)
+
+
+def _verify_zip_agent(archive: Path) -> bool:
+    member = f"{APP_NAME}/agent/{AGENT_JAR.name}"
+    try:
+        with zipfile.ZipFile(archive) as zipped:
+            return zipped.read(member) == AGENT_JAR.read_bytes()
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
 
 
 def _decode(data: bytes) -> str:
@@ -171,6 +177,10 @@ def main(argv: list[str] | None = None) -> int:
         print("\n  --dry-run：未执行任何命令")
         return 0
 
+    if not zipfile.is_zipfile(AGENT_JAR):
+        print("\n  [失败] 缺少可用的 agent/mc-mirror-agent.jar；先运行 agent/build.bat 或 agent/build.sh")
+        return 1
+
     if importlib.util.find_spec("PyInstaller") is None:
         print("\n  [失败] 未安装 PyInstaller。请先执行:")
         print("         pip install -r requirements-build.txt")
@@ -181,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     _copy_agent()
     _write_version(version)
     archive = _make_zip(version)
+    if not _verify_zip_agent(archive):
+        print("  [失败] ZIP 内的 agent JAR 与本次构建的 JAR 不一致")
+        return 1
     print(f"  已生成 {archive.relative_to(ROOT)}（{archive.stat().st_size // (1024 * 1024)} MB）")
 
     if args.no_smoke:

@@ -326,6 +326,7 @@ class ClientSession:
         self.protocol_parser.task_tracker = self.chunk_extractor.track_write
         # 容器内容（打开过的箱子等）合并进方块实体
         self.protocol_parser.on_container_items = self.chunk_extractor.update_container_items
+        self.protocol_parser.on_double_chest_items = self.chunk_extractor.update_double_chest_items
         # 登录阶段拿到服务端 DataVersion 后，按它切换世界目录布局（26.1+ / ≤26.0）
         self.protocol_parser.on_data_version = self.chunk_extractor.set_data_version
 
@@ -355,6 +356,7 @@ class ClientSession:
                 # 再落盘地图/实体等附加捕获，最后生成 level.dat
                 self.chunk_extractor.set_data_version(
                     self.protocol_parser.data_version)
+                await self.chunk_extractor.drain()
                 await self.protocol_parser.finalize_captures(
                     self.world_dir, self.chunk_extractor)
                 await self.chunk_extractor.shutdown()
@@ -498,12 +500,9 @@ class MinecraftProxy:
             logger.error(f"代理服务器异常: {exc}")
 
     async def shutdown(self) -> None:
-        if self.server:
-            self.server.close()
-            try:
-                await self.server.wait_closed()
-            except Exception:
-                pass
+        listener = self.server
+        if listener is not None:
+            listener.close()
 
         # 1) 请求所有会话停止，并关闭它们的套接字（尽快打断阻塞读）
         sessions = list(self.sessions)
@@ -519,4 +518,9 @@ class MinecraftProxy:
                 *(s.wait_closed(timeout=SESSION_SHUTDOWN_TIMEOUT) for s in sessions),
                 return_exceptions=True,
             )
+        if listener is not None:
+            try:
+                await listener.wait_closed()
+            except Exception:
+                pass
         logger.info("代理服务器已停止")

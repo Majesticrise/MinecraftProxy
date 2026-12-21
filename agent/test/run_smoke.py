@@ -74,34 +74,45 @@ async def run_phase(name: str, cmd: list[str], tmp: str) -> list[tuple[int, byte
         received.append((0 if clientbound else 1, bytes(frame)))
         return original_feed(self, frame, clientbound)
 
+    server = MirrorServer(host="127.0.0.1", port=0, world_dir=tmp, allow_download=False)
     mirror_mod.MirrorSession._feed = recording_feed
     try:
-        server = MirrorServer(host="127.0.0.1", port=0, world_dir=tmp,
-                               allow_download=False)
-        check(await server.start(), f"[{name}] 镜像服务启动")
+        started = await server.start()
+        check(started, f"[{name}] 镜像服务启动")
+        if not started:
+            return received
         port = server.port_number
         cp_sep = ";" if os.name == "nt" else ":"
         proc_cmd = [part.format(port=port, agent=AGENT_JAR, cls=HARNESS_CLS,
                                 netty=NETTY_JAR, sep=cp_sep)
                     for part in cmd]
-        proc = subprocess.Popen(proc_cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
-        try:
-            out, _ = await asyncio.wait_for(
-                asyncio.get_running_loop().run_in_executor(None, proc.communicate),
-                timeout=30,
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            print(f"  [FAIL] [{name}] 测试桩超时")
-            return received
-        if b"HARNESS:DONE" not in (out or b""):
+        proc = subprocess.Popen(proc_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        with proc:
+            reading = asyncio.create_task(asyncio.to_thread(proc.communicate))
+            try:
+                out, _ = await asyncio.wait_for(asyncio.shield(reading), timeout=30)
+            except asyncio.TimeoutError:
+                check(False, f"[{name}] 测试桩超时")
+                return received
+            finally:
+                if not reading.done():
+                    if proc.poll() is None:
+                        proc.kill()
+                    await reading
+        done = b"HARNESS:DONE" in (out or b"")
+        check(proc.returncode == 0, f"[{name}] 测试桩正常退出（rc={proc.returncode}）")
+        check(done, f"[{name}] 测试桩输出完成标记")
+        if not done or proc.returncode != 0:
             print(f"  [{name}] 测试桩输出（异常时排查用）:")
-            print("    " + (out or b"").decode("gbk", errors="replace")[:1500])
-        await asyncio.wait_for(server.shutdown(), timeout=10)
+            print("    " + (out or b"").decode("utf-8", errors="replace")[:1500])
         check(server._ever_connected, f"[{name}] agent 曾成功连接")
     finally:
-        mirror_mod.MirrorSession._feed = original_feed
+        try:
+            await asyncio.wait_for(server.shutdown(), timeout=10)
+        except asyncio.TimeoutError:
+            check(False, f"[{name}] 镜像服务关闭超时")
+        finally:
+            mirror_mod.MirrorSession._feed = original_feed
     return received
 
 

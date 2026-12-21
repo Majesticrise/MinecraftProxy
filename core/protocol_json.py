@@ -595,7 +595,8 @@ _NATIVE_NAMES = {
 # --------------------------------------------------------------------------
 # Slot 值 -> Anvil 物品
 # --------------------------------------------------------------------------
-def slot_to_item(value: Any, item_names: dict[int, str]) -> dict[str, Any] | None:
+def slot_to_item(value: Any, item_names: dict[int, str],
+                 enchantment_names: tuple[str, ...] = ()) -> dict[str, Any] | None:
     """
     把求值器读出的 Slot 值转成 Anvil 物品结构（与 containers._build_item 同构）。
 
@@ -639,7 +640,7 @@ def slot_to_item(value: Any, item_names: dict[int, str]) -> dict[str, Any] | Non
                     entry["tag"] = nbt.compound(data)
                     break
         from .item_components import convert_components
-        disk_components = convert_components(components)
+        disk_components = convert_components(components, enchantment_names)
         if disk_components:
             entry["components"] = nbt.compound(disk_components)
     return entry

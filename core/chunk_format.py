@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import math
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from . import nbt
 from .biome_registry import PLACEHOLDER_BIOME, BiomeRegistry, normalize_biome_name
-from .datatypes import PacketBuffer
+from .datatypes import BufferError, PacketBuffer
 from .legacy_blocks import legacy_block_state, legacy_state_id
 from .legacy_items import LEGACY_TILE_IDS, normalize_block_entity
 from .logger import setup_logger
@@ -138,6 +139,8 @@ def _read_paletted_container(
     min_bits: int,
     max_bits: int,
     has_data_length: bool = False,
+    *,
+    max_indirect_bits: int = 8,
 ):
     """返回 (values, palette, bits, single_value)
 
@@ -150,26 +153,31 @@ def _read_paletted_container(
     bits = buf.read_ubyte()
     if bits == 0:
         single = buf.read_varint()
+        # 有长度前缀的版本即使没有 long，也会写入 VarInt(0)。
+        if has_data_length:
+            length = buf.read_varint()
+            if length != 0:
+                raise ChunkFormatError(f"单值调色板的数据数组长度应为 0: {length}")
         return [single] * entries, [single], 0, single
 
     if not (min_bits <= bits <= max_bits):
         raise ChunkFormatError(f"调色板位宽非法: {bits}")
 
     palette: list[int] | None = None
-    if bits <= 8:
+    if bits <= max_indirect_bits:
         palette = []
         palette_len = buf.read_varint()
-        if palette_len < 0 or palette_len > entries:
+        if not 1 <= palette_len <= min(entries, 1 << bits):
             raise ChunkFormatError(f"调色板长度非法: {palette_len}")
         for _ in range(palette_len):
             palette.append(buf.read_varint())
-    # bits > 8: 直接模式，无调色板（palette 保持 None）
+    # 直接模式不带调色板，位宽取决于注册表大小。
 
     entries_per_long = 64 // bits
     long_count = math.ceil(entries / entries_per_long)
     if has_data_length:
         declared = buf.read_varint()
-        if declared < 0 or declared > long_count * 2:
+        if declared != long_count:
             raise ChunkFormatError(f"数据数组长度非法: {declared}")
         long_count = declared
     longs = [buf.read_ulong() for _ in range(long_count)]
@@ -180,6 +188,8 @@ def _read_paletted_container(
         long_index = i // entries_per_long
         bit_index = (i % entries_per_long) * bits
         values.append((longs[long_index] >> bit_index) & mask)
+    if palette is not None and max(values, default=0) >= len(palette):
+        raise ChunkFormatError("调色板索引越界")
     return values, palette, bits, None
 
 
@@ -408,7 +418,7 @@ def _read_one_section(
         buf, SECTION_BLOCK_COUNT, 4, 15, has_data_length
     )
     biome_values, biome_palette, biome_bits, biome_single = _read_paletted_container(
-        buf, SECTION_BIOME_COUNT, 1, 7, has_data_length
+        buf, SECTION_BIOME_COUNT, 1, 31, has_data_length, max_indirect_bits=3
     )
     return ChunkSection(
         block_count=block_count,
@@ -429,6 +439,8 @@ def _parse_sections(
     section_count: int | None,
     has_fluid_count: bool = True,
     has_data_length: bool = False,
+    *,
+    on_error: Callable[[str], None] | None = None,
 ) -> list[ChunkSection]:
     """
     解析 section 列表。
@@ -442,9 +454,21 @@ def _parse_sections(
         while not buf.at_end() and len(sections) < MAX_SECTIONS:
             sections.append(_read_one_section(buf, has_fluid_count, has_data_length))
     else:
-        for _ in range(section_count):
-            sections.append(_read_one_section(buf, has_fluid_count, has_data_length))
+        for index in range(section_count):
+            try:
+                sections.append(_read_one_section(buf, has_fluid_count, has_data_length))
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(f"节索引={index} 节段偏移={buf.offset}: {_chunk_error_reason(exc)}")
+                raise
     return sections
+
+
+def _chunk_error_reason(exc: Exception) -> str:
+    # 只输出已知解析错误；其他异常的信息可能包含输入原文。
+    if isinstance(exc, (BufferError, ChunkFormatError, nbt.NbtError)):
+        return str(exc)
+    return type(exc).__name__
 
 
 def _parse_sections_adaptive(
@@ -452,6 +476,8 @@ def _parse_sections_adaptive(
     declared_count: int,
     declared_fluid: bool,
     declared_data_length: bool,
+    *,
+    on_error: Callable[[str], None] | None = None,
 ) -> tuple[list[ChunkSection], bool, bool] | None:
     """
     自适应解析 section 区，返回 `(sections, has_fluid_count, has_data_length)`。
@@ -470,13 +496,25 @@ def _parse_sections_adaptive(
         if cand not in candidates:
             candidates.append(cand)
 
-    for fluid, data_length in candidates:
-        # 1) 先按声明节数精确解析
+    declared_error = ""
+
+    def remember_error(reason: str) -> None:
+        nonlocal declared_error
+        declared_error = reason
+
+    for index, (fluid, data_length) in enumerate(candidates):
+        # 1) 先按声明节数精确解析；只保留首选布局的诊断。
+        track_declared = index == 0 and on_error is not None
         try:
             buf = PacketBuffer(data)
-            sections = _parse_sections(buf, declared_count, fluid, data_length)
+            sections = _parse_sections(
+                buf, declared_count, fluid, data_length,
+                on_error=remember_error if track_declared else None,
+            )
             if buf.at_end() and sections:
                 return sections, fluid, data_length
+            if track_declared:
+                declared_error = f"节段偏移={buf.offset}: 剩余 {buf.remaining} 字节"
         except Exception:
             pass
         # 2) 再按贪婪模式反推节数
@@ -487,52 +525,43 @@ def _parse_sections_adaptive(
                 return sections, fluid, data_length
         except Exception:
             pass
+    if on_error is not None:
+        on_error(declared_error or "所有节布局均不匹配")
     return None
 
 
-def _apply_light(sections: list[ChunkSection], light: dict[str, Any]) -> None:
-    """
-    把光照数组分配到对应的 section。
+def _light_by_bit(light: Any, kind: str) -> dict[int, bytes]:
+    def field(name: str) -> Any:
+        return (light.get(name) if isinstance(light, dict) else getattr(light, name, None)) or []
 
-    掩码位 i 对应「最低世界高度以下第 i-1 个」节，即 section 索引 i-1；
-    因此 section 索引 s 对应掩码位 s+1。
-    """
-    def bit_set(mask: list[int], bit: int) -> bool:
-        index = bit // 64
-        if index < 0 or index >= len(mask):
-            return False
-        return bool((mask[index] >> (bit % 64)) & 1)
+    def set_bits(words: list[int]):
+        for word_index, word in enumerate(words):
+            word &= (1 << 64) - 1
+            while word:
+                lowest = word & -word
+                yield word_index * 64 + lowest.bit_length() - 1
+                word ^= lowest
 
-    sky_mask = light.get("sky_light_mask") or []
-    block_mask = light.get("block_light_mask") or []
-    sky_arrays = light.get("sky_light") or []
-    block_arrays = light.get("block_light") or []
+    # 数组按整个掩码中置位的次序排列，包含世界上下边界与未落盘的节。
+    zeros = bytes(2048)
+    values = dict.fromkeys(set_bits(field(f"empty_{kind}_light_mask")), zeros)
+    values.update(zip(set_bits(field(f"{kind}_light_mask")), field(f"{kind}_light"), strict=False))
+    return values
 
-    sky_cursor = 0
-    block_cursor = 0
-    for section_index, section in enumerate(sections):
-        bit = section_index + 1
-        if bit_set(sky_mask, bit):
-            if sky_cursor < len(sky_arrays):
-                section.sky_light = sky_arrays[sky_cursor]
-            sky_cursor += 1
-        if bit_set(block_mask, bit):
-            if block_cursor < len(block_arrays):
-                section.block_light = block_arrays[block_cursor]
-            block_cursor += 1
+
+def _apply_light(sections: list[ChunkSection], light: Any) -> None:
+    sky = _light_by_bit(light, "sky")
+    block = _light_by_bit(light, "block")
+    for bit, section in enumerate(sections, start=1):
+        if bit in sky:
+            section.sky_light = sky[bit]
+        if bit in block:
+            section.block_light = block[bit]
 
 
 def apply_light_update(sections: list[ChunkSection], light: Any) -> None:
     """把 ParsedLight（或等价 dict）应用到内存里的 section 列表"""
-    if isinstance(light, dict):
-        _apply_light(sections, light)
-        return
-    _apply_light(sections, {
-        "sky_light_mask": getattr(light, "sky_light_mask", None) or [],
-        "block_light_mask": getattr(light, "block_light_mask", None) or [],
-        "sky_light": getattr(light, "sky_light", None) or [],
-        "block_light": getattr(light, "block_light", None) or [],
-    })
+    _apply_light(sections, light)
 
 
 def parse_chunk_data_packet(
@@ -545,6 +574,8 @@ def parse_chunk_data_packet(
     block_entity_anonymous: bool = True,
     heightmap_anonymous: bool = False,
     has_trust_edges: bool = False,
+    *,
+    on_error: Callable[[str], None] | None = None,
 ) -> ParsedChunk | None:
     """
     解析 Chunk Data and Update Light 包。
@@ -568,42 +599,52 @@ def parse_chunk_data_packet(
     if not (1 <= section_count <= MAX_SECTIONS):
         section_count = DEFAULT_SECTIONS
 
+    buf = PacketBuffer(payload)
+    stage = "头部"
     try:
-        buf = PacketBuffer(payload)
         chunk_x = buf.read_int()
         chunk_z = buf.read_int()
         if abs(chunk_x) > 1_000_000 or abs(chunk_z) > 1_000_000:
-            return None
+            raise ChunkFormatError("区块坐标超出允许范围")
 
+        stage = "高度图"
         heightmaps = (
             _parse_heightmaps_nbt(buf, anonymous=heightmap_anonymous)
             if has_nbt_heightmaps else _parse_heightmaps(buf)
         )
 
+        stage = "节数据长度"
         data_len = buf.read_varint()
         if data_len < 0 or data_len > 16 * 1024 * 1024:
-            return None
+            raise ChunkFormatError(f"节数据长度非法: {data_len}")
+        section_start = buf.offset
         section_bytes = buf.read(data_len)
 
-        # 退化包过滤：真实的区块包必然带有高度图，且节数据至少包含
-        # section_count 个 Short（每个节 2 字节，空节为 -1）。二者皆无则
-        # 判定为「结构巧合」（例如 UUID + 小 VarInt 的其他数据包）。
+        # 退化包过滤：无高度图且连每节的 Short 都容不下，不视为区块包。
         if not heightmaps and data_len < section_count * 2:
-            return None
+            raise ChunkFormatError("无高度图且节数据过短")
 
+        stage = "方块实体"
         block_entities = _parse_block_entities(buf, anonymous=block_entity_anonymous)
+        stage = "光照"
         light = _parse_light(buf, has_trust_edges=has_trust_edges)
 
         if not buf.at_end():
-            return None
+            raise ChunkFormatError(f"光照后剩余 {buf.remaining} 字节")
 
         # 空区块的 Data 可能为空
         if data_len == 0:
             sections: list[ChunkSection] = []
             section_count_used = 0
         else:
+            stage = "节解码"
+            def section_error(reason: str) -> None:
+                if on_error is not None:
+                    on_error(f"阶段=节解码 节段起始偏移={section_start}: {reason}")
+
             adaptive = _parse_sections_adaptive(
-                section_bytes, section_count, has_fluid_count, has_data_length
+                section_bytes, section_count, has_fluid_count, has_data_length,
+                on_error=section_error if on_error is not None else None,
             )
             if adaptive is None:
                 return None
@@ -630,7 +671,9 @@ def parse_chunk_data_packet(
             min_section_y=min_section_y,
             section_count=section_count_used,
         )
-    except Exception:
+    except Exception as exc:
+        if on_error is not None:
+            on_error(f"阶段={stage} 包偏移={buf.offset}: {_chunk_error_reason(exc)}")
         return None
 
 
@@ -1414,6 +1457,8 @@ def parse_caves_chunk_data_packet(
     section_count: int = 24,
     min_section_y: int = -4,
     protocol_version: int | None = None,
+    *,
+    on_error: Callable[[str], None] | None = None,
 ) -> ParsedChunk | None:
     """
     解析 1.18 ~ 1.21.4 的 Chunk Data and Update Light 包。
@@ -1444,6 +1489,7 @@ def parse_caves_chunk_data_packet(
         block_entity_anonymous=block_entity_anonymous,
         heightmap_anonymous=heightmap_anonymous,
         has_trust_edges=has_trust_edges,
+        on_error=on_error,
     )
 
 
@@ -1874,46 +1920,40 @@ def patch_chunk_root_light(
     if not isinstance(sections, list):
         return False
 
-    # 掩码位 = 节在「世界高度内」的序号 + 1；用磁盘上的 "Y" 反推序号，
-    # 比依赖列表顺序更稳（旧版导出可能缺省某些节）
-    base_y = 0
-    if sections and isinstance(sections[0], dict):
-        first_y = sections[0].get("Y")
-        if isinstance(first_y, (int, float)):
-            base_y = int(first_y)
-
-    def bit_set(mask: list[int], bit: int) -> bool:
-        index = bit // 64
-        if index < 0 or index >= len(mask):
-            return False
-        return bool((mask[index] >> (bit % 64)) & 1)
-
-    sky_mask = getattr(light, "sky_light_mask", None) or []
-    block_mask = getattr(light, "block_light_mask", None) or []
-    sky_arrays = getattr(light, "sky_light", None) or []
-    block_arrays = getattr(light, "block_light", None) or []
-
+    base_y = root.get("yPos")
+    if not isinstance(base_y, int):
+        base_y = min((section["Y"] for section in sections
+                      if isinstance(section, dict) and isinstance(section.get("Y"), int)),
+                     default=0)
+    sky = _light_by_bit(light, "sky")
+    block = _light_by_bit(light, "block")
     changed = False
-    sky_cursor = 0
-    block_cursor = 0
     for section in sections:
-        if not isinstance(section, dict):
+        if not isinstance(section, dict) or not isinstance(section.get("Y"), int):
             continue
-        y_value = section.get("Y")
-        if not isinstance(y_value, (int, float)):
-            continue
-        bit = int(y_value) - base_y + 1
-        if bit_set(sky_mask, bit):
-            if sky_cursor < len(sky_arrays):
-                section["SkyLight"] = nbt.ByteArray(bytes(sky_arrays[sky_cursor]))
-                changed = True
-            sky_cursor += 1
-        if bit_set(block_mask, bit):
-            if block_cursor < len(block_arrays):
-                section["BlockLight"] = nbt.ByteArray(bytes(block_arrays[block_cursor]))
-                changed = True
-            block_cursor += 1
+        bit = section["Y"] - base_y + 1
+        if bit in sky:
+            # 缺省 SkyLight 会继承上方光照；要清空时必须显式保存零数组。
+            section["SkyLight"] = nbt.ByteArray(sky[bit])
+            changed = True
+        if bit in block:
+            section["BlockLight"] = nbt.ByteArray(block[bit])
+            changed = True
     return changed
+
+
+def _local_palette(ids: list[int]) -> tuple[list[int], list[int]]:
+    palette = list(dict.fromkeys(ids))
+    indices = {value: index for index, value in enumerate(palette)}
+    return palette, [indices[value] for value in ids]
+
+
+def section_biome_ids(section: ChunkSection) -> list[int]:
+    if section.biome_single is not None:
+        return [section.biome_single] * SECTION_BIOME_COUNT
+    if section.biome_palette is None:
+        return section.biomes
+    return [section.biome_palette[index] for index in section.biomes]
 
 
 def _build_block_states(section: ChunkSection, registry: Any) -> dict[str, Any]:
@@ -1924,18 +1964,16 @@ def _build_block_states(section: ChunkSection, registry: Any) -> dict[str, Any]:
         )}
 
     palette = section.block_palette
+    values = section.block_states
     if not palette:
-        # 直接模式：无 palette，数据按原采样位宽重新打包
-        bits = max(4, section.block_bits)
-        data = _pack_values(section.block_states, bits, SECTION_BLOCK_COUNT)
-        return {"data": nbt.LongArray(data)}
+        palette, values = _local_palette(values or [0])
 
     bits = _bits_for_palette(len(palette), 4)
     if bits == 0:
         return {"palette": nbt.List(
             nbt.TAG_COMPOUND, [_build_palette_entry(registry, palette[0])]
         )}
-    data = _pack_values(section.block_states, bits, SECTION_BLOCK_COUNT)
+    data = _pack_values(values, bits, SECTION_BLOCK_COUNT)
     return {
         "palette": nbt.List(
             nbt.TAG_COMPOUND,
@@ -1984,19 +2022,18 @@ def _build_biomes(
         return {"palette": nbt.List(nbt.TAG_STRING, [nbt.String(names[0])])}
 
     palette = section.biome_palette
+    values = section.biomes
     if not palette:
-        if section.biome_single is None and section.biome_bits <= 0:
+        if section.biome_bits <= 0 or not values:
             # 旧版数据（1.8 / 1.16）：生物群系无调色板，统一占位
             return {"palette": nbt.List(nbt.TAG_STRING, [nbt.String(PLACEHOLDER_BIOME)])}
-        bits = max(1, section.biome_bits)
-        data = _pack_values(section.biomes, bits, SECTION_BIOME_COUNT)
-        return {"data": nbt.LongArray(data)}
+        palette, values = _local_palette(values)
 
     bits = _bits_for_palette(len(palette), 1)
     if bits == 0:
         names = _biome_names_for([palette[0]], biome_registry, normalize_biomes)
         return {"palette": nbt.List(nbt.TAG_STRING, [nbt.String(names[0])])}
-    data = _pack_values(section.biomes, bits, SECTION_BIOME_COUNT)
+    data = _pack_values(values, bits, SECTION_BIOME_COUNT)
     names = _biome_names_for(list(palette), biome_registry, normalize_biomes)
     return {
         "palette": nbt.List(nbt.TAG_STRING, [nbt.String(n) for n in names]),
@@ -2163,7 +2200,6 @@ def build_chunk_nbt(
     air_palette = nbt.List(nbt.TAG_COMPOUND,
                            [nbt.compound({"Name": nbt.String("minecraft:air")})])
     # 生物群系调色板的元素必须是字符串（见 `_build_biomes` 的说明）
-    plains_palette = nbt.List(nbt.TAG_STRING, [nbt.String(PLACEHOLDER_BIOME)])
 
     # 旧版（1.8 / 1.16）没有每节调色板，整个区块共享一份生物群系数据
     legacy_container: dict[str, Any] | None = None
@@ -2180,7 +2216,8 @@ def build_chunk_nbt(
             empty_tag: dict[str, Any] = {
                 "Y": nbt.Byte(base_y + index),
                 "block_states": nbt.compound({"palette": air_palette}),
-                "biomes": nbt.compound(legacy_container or {"palette": plains_palette}),
+                "biomes": nbt.compound(legacy_container or
+                                       _build_biomes(section, biome_registry, normalize_biomes)),
             }
             # 空节同样可以携带光照数据
             if section.sky_light is not None:
@@ -2284,11 +2321,11 @@ def compress_chunk_nbt(raw_nbt: bytes) -> bytes:
 # Chunk Biomes（1.19.4+ 的生物群系增量更新）
 # --------------------------------------------------------------------------
 def _unpack_chunk_pos(packed: int) -> tuple[int, int]:
-    """packedChunkPos：高 32 位是 x，低 32 位是 z（均有符号）"""
-    x = packed >> 32
-    z = packed & 0xFFFFFFFF
-    if z >= 0x80000000:
-        z -= 0x100000000
+    """ChunkPos.toLong：低 32 位是 x，高 32 位是 z（均有符号）。"""
+    z = packed >> 32
+    x = packed & 0xFFFFFFFF
+    if x >= 0x80000000:
+        x -= 0x100000000
     return x, z
 
 
@@ -2316,11 +2353,14 @@ def parse_chunk_biomes(
             blob = PacketBuffer(buf.read(length))
             sections: list[list[int]] = []
             for _section in range(max(0, section_count)):
-                values, _palette, _bits, _single = _read_paletted_container(
-                    blob, SECTION_BIOME_COUNT, 1, 7, has_data_length)
-                sections.append(values)
+                values, palette, _, single = _read_paletted_container(
+                    blob, SECTION_BIOME_COUNT, 1, 31, has_data_length, max_indirect_bits=3)
+                sections.append([palette[index] for index in values]
+                                if palette is not None and single is None else values)
+            if not blob.at_end():
+                return None
             result.append((chunk_x, chunk_z, sections))
-        return result
+        return result if buf.at_end() else None
     except Exception:
         return None
 
@@ -2332,14 +2372,19 @@ def apply_biome_override(chunk: ParsedChunk, sections: list[list[int]]) -> int:
         if index >= len(chunk.sections) or not values:
             continue
         section = chunk.sections[index]
-        if list(section.biomes) == list(values):
+        if section_biome_ids(section) == values:
             continue
-        section.biomes = list(values)
-        section.biome_palette = sorted(set(values))
-        section.biome_bits = _bits_for_palette(len(section.biome_palette), 1)
-        section.biome_single = (values[0] if len(section.biome_palette) == 1 else None)
+        _set_section_biomes(section, values)
         changed += 1
     return changed
+
+
+def _set_section_biomes(section: ChunkSection, values: list[int]) -> None:
+    palette, indices = _local_palette(values)
+    section.biome_single = palette[0] if len(palette) == 1 else None
+    section.biome_palette = palette
+    section.biome_bits = _bits_for_palette(len(palette), 1)
+    section.biomes = list(values) if section.biome_single is not None else indices
 
 
 def patch_chunk_root_biomes(
@@ -2372,12 +2417,8 @@ def patch_chunk_root_biomes(
         section = by_y.get(min_section_y + index)
         if section is None or not values:
             continue
-        probe = ChunkSection(
-            block_count=-1, fluid_count=0, block_states=[], biomes=list(values),
-            biome_palette=sorted(set(values)),
-            biome_bits=_bits_for_palette(len(set(values)), 1),
-            biome_single=(values[0] if len(set(values)) == 1 else None),
-        )
+        probe = ChunkSection(block_count=-1, fluid_count=0, block_states=[], biomes=[])
+        _set_section_biomes(probe, values)
         section["biomes"] = _build_biomes(probe, biome_registry, normalize_biomes)
         changed = True
     return changed

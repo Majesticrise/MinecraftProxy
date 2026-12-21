@@ -309,9 +309,9 @@ def build_1_18_chunk(cx, cz, section_count=24, trust_edges=True):
     section += struct.pack(">h", 50)     # block count
     # 注意：1.18 无 fluid_count
     # 单值调色板（bits=0）：全部为石头
-    section += bytes([0]) + write_varint(stone)
+    section += bytes([0]) + write_varint(stone) + write_varint(0)
     # biomes: PalettedContainer(64) 单值
-    section += bytes([0]) + write_varint(1)
+    section += bytes([0]) + write_varint(1) + write_varint(0)
 
     data = bytearray(section)
     for _ in range(section_count - 1):
@@ -827,17 +827,17 @@ def test_1_8_session_flow():
 
 
 def _build_modern_join_game(game_mode, world_names, world_type, world_name,
-                            with_world_names=True, dimension_types=None):
+                            version=763, dimension_types=None):
     """构造 1.16 ~ 1.20.1 的 Join Game 载荷（含 Registry Codec）。"""
     payload = bytearray()
     payload += struct.pack(">i", 0)          # Entity ID
-    payload += b"\x00"                        # isHardcore
+    if version >= 751:
+        payload += b"\x00"                    # isHardcore
     payload += bytes([game_mode])             # gameMode
     payload += b"\xff"                        # previousGameMode = -1
-    if with_world_names:
-        payload += write_varint(len(world_names))
-        for name in world_names:
-            payload += write_string(name)
+    payload += write_varint(len(world_names))
+    for name in world_names:
+        payload += write_string(name)
     types = dimension_types or {
         "minecraft:overworld": nbt.compound({"height": 384, "min_y": -64}),
         "minecraft:the_nether": nbt.compound({"height": 256, "min_y": 0}),
@@ -853,7 +853,10 @@ def _build_modern_join_game(game_mode, world_names, world_type, world_name,
         }),
     })
     payload += nbt.build_root(codec, "")
-    payload += write_string(world_type)
+    if 751 <= version <= 758:
+        payload += nbt.build_root(types[world_type], "")
+    else:
+        payload += write_string(world_type)
     payload += write_string(world_name)
     payload += struct.pack(">q", 0)          # hashedSeed
     payload += write_varint(20)              # maxPlayers
@@ -901,15 +904,17 @@ def test_modern_join_game_dimension():
           (parser.section_count, parser.min_section_y) == (16, 0),
           f"got {(parser.section_count, parser.min_section_y)}")
 
-    # 3) 1.16 ~ 1.16.1：没有 worldNames 数组
-    payload = _build_modern_join_game(
-        0, [], "minecraft:overworld", "minecraft:overworld", with_world_names=False)
-    parser = ProtocolParser(allow_download=False)
-    parser.protocol_version = 751
-    parser.chunk_family = chunk_format_family(751)
-    parser._on_login(payload)
-    check("无 worldNames 数组仍能解析", parser.dimension_name == "minecraft:overworld",
-          f"got {parser.dimension_name!r}")
+    # 735/736 带世界列表但没有独立的 hardcore；751 起有内联维度。
+    for version, geometry in ((735, (16, 0)), (751, (16, 0)), (758, (32, -2))):
+        payload = _build_modern_join_game(
+            0, ["example:overworld"], "example:type", "example:overworld", version=version,
+            dimension_types={"example:type": nbt.compound({"height": 512, "min_y": -32})})
+        parser = ProtocolParser(allow_download=False)
+        parser.protocol_version = version
+        parser.chunk_family = chunk_format_family(version)
+        parser._on_login(payload)
+        check(f"{version} 读取真正的维度名及节高", parser.dimension_name == "example:overworld"
+              and (parser.section_count, parser.min_section_y) == geometry)
 
     # 4) 自定义维度类型（512 高度）来自 Registry Codec
     payload = _build_modern_join_game(
@@ -941,6 +946,63 @@ def test_modern_join_game_dimension():
     check("原版下界仍归并", _dimension_key("minecraft:the_nether") == "minecraft:the_nether")
 
 
+def test_configuration_dimensions_and_uuid():
+    def configured_join(dimension, name):
+        return (struct.pack(">i", 8) + b"\x00" + write_varint(1) + write_string(name)
+                + b"\x14\x0a\x08\x00\x01\x00" + dimension + write_string(name)
+                + bytes(13))
+
+    def parser_for(version):
+        parser = ProtocolParser(allow_download=False)
+        parser.protocol_version = version
+        parser.chunk_family = chunk_format_family(version)
+        return parser
+
+    key = "example:wide"
+    world = "example:custom"
+    geometry = nbt.compound({"height": 512, "min_y": -96})
+    codec = nbt.compound({"minecraft:dimension_type": nbt.compound({
+        "value": nbt.List(nbt.TAG_COMPOUND, [nbt.compound({
+            "id": nbt.Int(0), "name": nbt.String(key), "element": geometry,
+        })]),
+    })})
+    for version in (764, 765):
+        parser = parser_for(version)
+        parser._on_registry_data(nbt.serialize_anonymous_tag(codec))
+        parser._on_login(configured_join(write_string(key), world))
+        check(f"{version} 从匿名 Codec 读取自定义高度", parser.dimension_name == world
+              and (parser.section_count, parser.min_section_y) == (32, -6))
+        parser._on_respawn(write_string("minecraft:the_nether") + write_string("minecraft:the_nether"))
+        check(f"{version} Respawn 使用字符串维度类型", parser.section_count == 16)
+
+    registry_packet = (write_string("minecraft:dimension_type") + b"\x02"
+                       + write_string("minecraft:the_nether") + b"\x00"
+                       + write_string(key) + b"\x01" + nbt.serialize_anonymous_tag(geometry))
+    for version in (766, 774):
+        parser = parser_for(version)
+        other_session = parser_for(version)
+        parser._on_registry_data(registry_packet)
+        parser._on_login(configured_join(b"\x01", world))
+        check(f"{version} 数字维度类型保持缺省条目的 ID", parser.dimension_name == world
+              and (parser.section_count, parser.min_section_y) == (32, -6))
+        other_session._on_login(configured_join(b"\x01", world))
+        check(f"{version} 其他会话不继承维度注册表", other_session.section_count == 24)
+        parser._on_respawn(b"\x00" + write_string("example:custom_nether"))
+        check(f"{version} Respawn 使用类型而不是世界名", parser.dimension_name == "example:custom_nether"
+              and (parser.section_count, parser.min_section_y) == (16, 0))
+        for name in ("minecraft:plains", "minecraft:desert"):
+            parser._on_registry_data(write_string("minecraft:worldgen/biome") + b"\x01"
+                                     + write_string(name) + b"\x00")
+        check(f"{version} 同长度生物群系注册表可刷新",
+              parser.biome_registry.name_for(0) == "minecraft:desert")
+
+    parser = parser_for(763)
+    parser._on_login_success(bytes.fromhex("24000000000040008000000000000000")
+                             + write_string("Alice") + b"\x00")
+    check("二进制 UUID 首字节为 0x24 也按协议解析", parser.player_data.name == "Alice"
+          and parser.player_data.uuid == "24000000-0000-4000-8000-000000000000")
+
+
 def main():
     print("== 多版本兼容测试 ==")
     test_legacy_parse()
@@ -962,6 +1024,7 @@ def main():
     test_legacy_mapping()
     test_legacy_state_id()
     test_modern_join_game_dimension()
+    test_configuration_dimensions_and_uuid()
     print(f"\n===== 多版本测试: {PASS} 通过, {FAIL} 失败 =====")
     return 1 if FAIL else 0
 

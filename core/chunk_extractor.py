@@ -304,11 +304,18 @@ class AnvilWriter:
         compressed_nbt: bytes,
         dimension: Any = 0,
         subdir: str = "region",
+        preserve_structures: bool = False,
     ) -> bool:
         """把（已 zlib 压缩的）区块 NBT 写入区域文件"""
         if not compressed_nbt:
             return False
         async with self.lock:
+            if preserve_structures:
+                path = self._get_region_path(chunk_x, chunk_z, dimension, subdir)
+                index = (chunk_x & 31) + (chunk_z & 31) * 32
+                previous = await asyncio.to_thread(self._read_chunk_sync, path, index, chunk_x, chunk_z)
+                if previous is not None:
+                    compressed_nbt = _preserve_saved_structures(previous, compressed_nbt)
             return await self._save_chunk_locked(
                 chunk_x, chunk_z, compressed_nbt, dimension, subdir
             )
@@ -615,6 +622,7 @@ class ChunkExtractor:
         self._container_patches: dict[tuple[Any, int, int], dict[tuple[int, int, int], list]] = {}
         # 补丁条目的插入顺序（FIFO 淘汰，防止长时间挂机内存无限增长）
         self._container_order: deque[tuple[Any, int, int, int]] = deque()
+        self._double_chest_patches: dict[tuple[Any, int, int, int], list] = {}
         # 已计入 containers_captured 的容器坐标（重放时避免重复计数）
         self._counted_containers: set[tuple[Any, int, int, int]] = set()
         # 上个会话恢复的容器补丁数量（统计展示用）
@@ -697,7 +705,10 @@ class ChunkExtractor:
                         f"containers.json 条目超过上限 {MAX_CONTAINER_PATCHES}，"
                         "其余已忽略")
                     break
-                self._register_container_patch(dimension, x, y, z, items)
+                if entry.get("double_chest") is True:
+                    self._remember_double_chest(dimension, x, y, z, items)
+                else:
+                    self._register_container_patch(dimension, x, y, z, items)
                 restored += 1
         self.containers_restored = restored
         # 恢复的条目不算「本次捕获」
@@ -708,7 +719,7 @@ class ChunkExtractor:
 
     def save_container_sidecar(self) -> bool:
         """把容器补丁写成 `<world_dir>/containers.json`（临时文件 + 原子替换）"""
-        if not self._container_patches:
+        if not self._container_patches and not self._double_chest_patches:
             return False
         dimensions: dict[str, list[dict[str, Any]]] = {}
         for (dimension, _cx, _cz), patches in self._container_patches.items():
@@ -718,6 +729,12 @@ class ChunkExtractor:
                 if encoded is None:
                     continue
                 bucket.append({"x": x, "y": y, "z": z, "items_b64": encoded})
+        for (dimension, x, y, z), items in self._double_chest_patches.items():
+            encoded = _encode_container_items(items)
+            if encoded is not None:
+                dimensions.setdefault(str(dimension), []).append({
+                    "x": x, "y": y, "z": z, "items_b64": encoded, "double_chest": True,
+                })
         if not dimensions:
             return False
 
@@ -785,7 +802,8 @@ class ChunkExtractor:
         # 覆盖写入是「整块重写」，已捕获的容器内容必须重新合并回去
         nbt_data = self._apply_container_patches(dimension, chunk_x, chunk_z, nbt_data)
 
-        success = await self.anvil_writer.save_chunk(chunk_x, chunk_z, nbt_data, dimension)
+        success = await self.anvil_writer.save_chunk(
+            chunk_x, chunk_z, nbt_data, dimension, preserve_structures=True)
         if not success:
             # 不缓存失败键：否则重发的同一区块会被永久跳过
             self.stats["chunks_failed"] += 1
@@ -856,6 +874,75 @@ class ChunkExtractor:
         if (dimension, x >> 4, z >> 4) in self._saved_keys:
             return await self._patch_saved_chunk(dimension, x, y, z, items)
         return True
+
+    async def update_double_chest_items(
+        self, dimension: Any, x: int, y: int, z: int, items: list,
+    ) -> bool:
+        self._remember_double_chest(dimension, x, y, z, items)
+        return True
+
+    def _remember_double_chest(self, dimension: Any, x: int, y: int, z: int, items: list) -> None:
+        key = (dimension, x, y, z)
+        self._double_chest_patches.pop(key, None)
+        self._double_chest_patches[key] = items
+        if len(self._double_chest_patches) > MAX_CONTAINER_PATCHES:
+            del self._double_chest_patches[next(iter(self._double_chest_patches))]
+
+    async def flush_double_chests(self) -> None:
+        cache: dict[tuple[Any, int, int], dict | None] = {}
+
+        async def read(dimension: Any, x: int, z: int) -> dict | None:
+            key = (dimension, x >> 4, z >> 4)
+            if key not in cache:
+                raw = await self.anvil_writer.read_chunk(key[1], key[2], dimension)
+                try:
+                    value, _ = nbt.parse_named_tag(raw, 0) if raw is not None else (None, 0)
+                except Exception:
+                    value = None
+                cache[key] = value if isinstance(value, dict) else None
+            return cache[key]
+
+        for key, items in list(self._double_chest_patches.items()):
+            dimension, x, y, z = key
+            root = await read(dimension, x, z)
+            if root is None:
+                continue
+            name, props = _block_state_at(root, x, y, z)
+            if name not in _DOUBLE_CHEST_BLOCKS:
+                # 9x6 菜单也可由插件打开，并不代表玩家点击了双箱。
+                continue
+            neighbor = _connected_chest(x, z, props)
+            if neighbor is None:
+                if props and "type" in props:
+                    continue
+                adjacent = [(x + dx, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+                matches = []
+                for nx, nz in adjacent:
+                    other = await read(dimension, nx, nz)
+                    if other is not None and _block_state_at(other, nx, y, nz)[0] == name:
+                        matches.append((nx, nz))
+                if len(matches) != 1:
+                    continue
+                neighbor = matches[0]
+            nx, nz = neighbor
+            other = await read(dimension, nx, nz)
+            if other is None:
+                continue  # 保存窗口快照；将来两个区块都存在时再重试。
+            other_name, other_props = _block_state_at(other, nx, y, nz)
+            if other_name != name or (props and props.get("type") in ("left", "right")
+                                      and ((other_props or {}).get("type") == props.get("type")
+                                           or (other_props or {}).get("facing") != props.get("facing")
+                                           or _connected_chest(nx, nz, other_props) != (x, z))):
+                continue
+            first, second = _split_chest_items(items)
+            if not _this_half_is_first(props, x, z, nx, nz):
+                first, second = second, first
+            self._register_container_patch(dimension, x, y, z, first)
+            self._register_container_patch(dimension, nx, y, nz, second)
+            mine = await self._patch_saved_chunk(dimension, x, y, z, first)
+            theirs = await self._patch_saved_chunk(dimension, nx, y, nz, second)
+            if mine and theirs:
+                del self._double_chest_patches[key]
 
     def _register_container_patch(
         self, dimension: Any, x: int, y: int, z: int, items: list
@@ -1380,29 +1467,45 @@ def _decode_container_items(encoded: Any) -> list | None:
     return [item for item in items if isinstance(item, dict)]
 
 
-def _merge_items_into_root(root: dict, x: int, y: int, z: int, items: list) -> bool:
-    """把 Items 合并进 (x,y,z) 的方块实体；实体不存在时按方块名补建。
+def _preserve_saved_structures(previous: bytes, incoming: bytes) -> bytes:
+    """网络区块没有结构数据，地形重写不能抹掉已写入的结构。"""
+    try:
+        old, _ = nbt.parse_named_tag(previous, 0)
+        structures = old.get("structures") if isinstance(old, dict) else None
+        if not isinstance(structures, dict) or not any(structures.values()):
+            return incoming
+        new, _ = nbt.parse_named_tag(zlib.decompress(incoming), 0)
+        if not isinstance(new, dict):
+            return incoming
+        emitted = new.get("structures")
+        merged = dict(structures)
+        if isinstance(emitted, dict):
+            for key, value in emitted.items():
+                old_value = merged.get(key)
+                if isinstance(value, dict) and isinstance(old_value, dict):
+                    merged[key] = {**old_value, **value}
+                elif key not in merged or value:
+                    merged[key] = value
+        new["structures"] = nbt.compound(merged)
+        return zlib.compress(nbt.build_root(new, ""), 6)
+    except Exception as exc:
+        logger.debug(f"无法保留旧区块结构: {exc}")
+        return incoming
 
-    双箱（54 格内容）会自动拆成 27+27 写进两个半格：
-      * 1.13+：由方块状态的 type 属性（left/right）精确判定哪半格拿前 27 格；
-      * 更早版本（我们的旧版导出不含属性）：按「坐标小的半格拿前 27 格」
-        的确定规则拆分——朝向未知，两半各有一半概率对调（打开时可见顺序颠倒，
-        内容不丢）。
-    """
+
+def _merge_items_into_root(root: dict, x: int, y: int, z: int, items: list) -> bool:
+    """把 Items 合并进 (x,y,z) 的方块实体；实体不存在时按方块名补建。"""
     block_name, properties = _block_state_at(root, x, y, z)
-    if block_name in _DOUBLE_CHEST_BLOCKS and len(items) == _CHEST_HALF_SLOTS * 2:
-        neighbor = _find_double_chest_neighbor(root, x, y, z, block_name)
+    if block_name in _DOUBLE_CHEST_BLOCKS and any(27 <= int(item.get("Slot", -1)) < 54 for item in items):
+        neighbor = _find_double_chest_neighbor(root, x, y, z, block_name, properties)
         if neighbor is not None:
             nx, nz = neighbor
-            this_first = _this_half_is_first(properties, x, z, nx, nz)
-            first, second = items[:_CHEST_HALF_SLOTS], items[_CHEST_HALF_SLOTS:]
-            _reslot(first)
-            _reslot(second)
-            mine = first if this_first else second
-            other = second if this_first else first
+            first, second = _split_chest_items(items)
+            mine, other = (first, second) if _this_half_is_first(properties, x, z, nx, nz) else (second, first)
             _merge_items_into_root(root, x, y, z, mine)
             _merge_items_into_root(root, nx, y, nz, other)
             return True
+        return False
 
     entities_list = root.get("block_entities")
     if not isinstance(entities_list, nbt.List):
@@ -1485,44 +1588,61 @@ def _merge_block_entities_into_root(
     return changed
 
 
-def _reslot(items: list) -> None:
-    """把拆分后的半箱物品重新编号为 0~26（右半格原 Slot 是 27~53）"""
-    for index, entry in enumerate(items):
-        entry["Slot"] = nbt.Byte(index)
+def _split_chest_items(items: list) -> tuple[list, list]:
+    first: list = []
+    second: list = []
+    for item in items:
+        slot = int(item.get("Slot", -1))
+        if 0 <= slot < _CHEST_HALF_SLOTS * 2:
+            half = first if slot < _CHEST_HALF_SLOTS else second
+            half.append({**item, "Slot": nbt.Byte(slot % _CHEST_HALF_SLOTS)})
+    return first, second
+
+
+def _connected_chest(x: int, z: int, properties: dict | None) -> tuple[int, int] | None:
+    props = properties or {}
+    name = props.get("facing")
+    if not isinstance(name, str):
+        return None
+    facing = {"north": (0, -1), "east": (1, 0), "south": (0, 1), "west": (-1, 0)}.get(name)
+    side = props.get("type")
+    if facing is None or side not in ("left", "right"):
+        return None
+    dx, dz = facing
+    direction = 1 if side == "left" else -1
+    return x - dz * direction, z + dx * direction
 
 
 def _find_double_chest_neighbor(
-    root: dict, x: int, y: int, z: int, block_name: str
+    root: dict, x: int, y: int, z: int, block_name: str, properties: dict | None,
 ) -> tuple[int, int] | None:
-    """在四个水平邻居里找同种箱子（找到即为双箱）"""
-    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        name, _props = _block_state_at(root, x + dx, y, z + dz)
-        if name == block_name:
-            return (x + dx, z + dz)
-    return None
+    connected = _connected_chest(x, z, properties)
+    if connected is not None:
+        nx, nz = connected
+        name, other = _block_state_at(root, nx, y, nz)
+        if name == block_name and _connected_chest(nx, nz, other) == (x, z):
+            return connected
+        return None
+    if properties and "type" in properties:
+        return None
+    matches = [(x + dx, z + dz) for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))
+               if _block_state_at(root, x + dx, y, z + dz)[0] == block_name]
+    return matches[0] if len(matches) == 1 else None
 
 
-def _this_half_is_first(
-    properties: dict | None, x: int, z: int, nx: int, nz: int
-) -> bool:
-    """判定 (x,z) 半格是否对应窗口物品列表的前 27 格。
-
-    * 有 type 属性（1.13+）：type=left -> 前 27 格（left/right 由朝向
-      几何关系定义，方块状态里已带）；
-    * 无属性（旧版导出）：坐标字典序小的半格拿前 27 格（确定规则）。
-    """
-    if isinstance(properties, dict):
-        chest_type = properties.get("type")
-        if chest_type == "left":
-            return True
-        if chest_type == "right":
-            return False
+def _this_half_is_first(properties: dict | None, x: int, z: int, nx: int, nz: int) -> bool:
+    side = (properties or {}).get("type")
+    if isinstance(side, str) and side in ("left", "right"):
+        return side == "right"  # ChestBlock.getBlockType: RIGHT -> FIRST
     return (x, z) < (nx, nz)
 
 
 def _block_state_at(root: dict, x: int, y: int, z: int) -> tuple[str | None, dict | None]:
     """从区块 NBT 里读 (x,y,z) 处的 (方块资源名, 属性字典)"""
     try:
+        if (("xPos" in root and int(root["xPos"]) != x >> 4)
+                or ("zPos" in root and int(root["zPos"]) != z >> 4)):
+            return None, None
         sections = root.get("sections")
         if not sections:
             return None, None

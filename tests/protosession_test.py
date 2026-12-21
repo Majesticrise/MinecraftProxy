@@ -13,7 +13,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import nbt
-from core.chunk_extractor import _merge_items_into_root
+from core.chunk_extractor import ChunkExtractor, _merge_items_into_root
 from core.containers import parse_set_slot, parse_window_items
 from core.datatypes import PacketBuffer, write_varint
 from core.entities import EntityTracker, _entity_nbt
@@ -463,6 +463,58 @@ def test_double_chest_split():
     check(_items_at(root, 1, 5, 0) is None, "邻居未被波及")
 
 
+    root = _double_chest_root()
+    sparse = [_items54()[30]]
+    check(_merge_items_into_root(root, 0, 5, 0, sparse), "稀疏双箱按 Slot 分组")
+    left, right = _items_at(root, 0, 5, 0), _items_at(root, 1, 5, 0)
+    check(left and left[0]["Slot"] == 3 and right == [] and sparse[0]["Slot"] == 30,
+          "原版右半优先，槽 30 写左半槽 3，且不修改快照")
+
+
+def test_cross_chunk_double_chest():
+    import asyncio
+    import tempfile
+    import zlib
+
+    async def scenario():
+        with tempfile.TemporaryDirectory() as tmp:
+            dimension = "minecraft:overworld"
+            ex = ChunkExtractor(tmp)
+            for chunk_x, local_x, palette_index in ((0, 15, 1), (1, 0, 2)):
+                root = _double_chest_root()
+                root["xPos"], root["zPos"] = nbt.Int(chunk_x), nbt.Int(0)
+                longs = [0] * 256
+                local = (5 << 8) | local_x
+                longs[local // 16] = palette_index << ((local % 16) * 4)
+                root["sections"][0]["block_states"]["data"] = nbt.LongArray(longs)
+                await ex.save_chunk((chunk_x, 0, zlib.compress(nbt.build_root(root))), dimension)
+            parser = ProtocolParser(allow_download=False)
+            parser.protocol_version = 758
+            parser.item_names = dict(ITEM_NAMES)
+            parser._window_pos[1] = (15, 5, 0)
+            parser.task_tracker = ex.track_write
+            parser.on_double_chest_items = ex.update_double_chest_items
+            occupied = b"\x01" + write_varint(1) + write_varint(1) + b"\x00"
+            parser._on_window_items(b"\x01\x00" + write_varint(90) + b"".join(
+                occupied if i in (30, 80) else b"\x00" for i in range(90)) + b"\x00")
+            await ex.drain()
+            await ex.flush_double_chests()
+            raws = [await ex.anvil_writer.read_chunk(x, 0, dimension) for x in (0, 1)]
+            roots = [nbt.parse_named_tag(raw)[0] for raw in raws]
+            left = _items_at(roots[0], 15, 5, 0)
+            right = _items_at(roots[1], 16, 5, 0)
+            check(left and [item["Slot"] for item in left] == [3] and right == [],
+                  "跨区块稀疏双箱落盘，不包含玩家背包槽位")
+            await ex.update_double_chest_items(dimension, 16, 5, 0, [])
+            await ex.flush_double_chests()
+            raw = await ex.anvil_writer.read_chunk(0, 0, dimension)
+            check(_items_at(nbt.parse_named_tag(raw)[0], 15, 5, 0) == [],
+                  "空窗口清除另一半的旧内容")
+            await ex.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_modern_table_aliases():
     """1.21.11（协议 774）动态表：compress 等别名必须落到处理器上"""
     print("\n== 1.21.11 动态包表别名 ==")
@@ -503,6 +555,7 @@ def main() -> int:
     test_set_slot_flow()
     test_equipment_and_metadata()
     test_double_chest_split()
+    test_cross_chunk_double_chest()
     test_modern_table_aliases()
     print(f"\n===== 运行时协议测试: {PASS} 通过, {FAIL} 失败 =====")
     return 1 if FAIL else 0

@@ -128,7 +128,14 @@ def _read_string(data, offset: int) -> tuple[str, int]:
     offset += 2
     if offset + length > len(data):
         raise NbtError("字符串内容越界")
-    text = data[offset:offset + length].decode("utf-8", errors="replace")
+    # Java DataInput.readUTF: NUL 是 C0 80，补充字符按 UTF-16 代理对写入。
+    # 仍能读取以前版本写出的普通 UTF-8 文件。
+    raw = bytes(data[offset:offset + length]).replace(b"\xc0\x80", b"\x00")
+    try:
+        text = raw.decode("utf-8", errors="surrogatepass")
+    except UnicodeDecodeError:
+        text = raw.decode("utf-8", errors="replace")
+    text = text.encode("utf-16-be", "surrogatepass").decode("utf-16-be", "surrogatepass")
     return String(text), offset + length
 
 
@@ -277,7 +284,12 @@ def _type_id(value) -> int:
 
 
 def _write_string(out: bytearray, text: str) -> None:
-    raw = text.encode("utf-8")
+    # DataOutput.writeUTF 按 UTF-16 代码单元编码，不使用四字节 UTF-8。
+    utf16 = text.encode("utf-16-be", "surrogatepass")
+    units = "".join(chr(unit) for (unit,) in struct.iter_unpack(">H", utf16))
+    raw = units.encode("utf-8", "surrogatepass").replace(b"\x00", b"\xc0\x80")
+    if len(raw) > 0xFFFF:
+        raise NbtError("NBT Modified UTF-8 字符串超过 65535 字节")
     out += struct.pack(">H", len(raw))
     out += raw
 

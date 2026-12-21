@@ -46,6 +46,7 @@ from .chunk_format import (
     parse_mid_chunk_data_packet,
     parse_unload_chunk_packet,
     parse_update_light_packet,
+    section_biome_ids,
 )
 from .containers import (
     container_entity_id,
@@ -113,6 +114,10 @@ VERSION_FLATTENED_1_16_MAX = 754  # 1.16.5：最后一个带 groundUp 的版本
 VERSION_FLATTENED_1_17_MAX = 756  # 1.17.1：无 groundUp，bitMap 是 i64[]varint
 VERSION_CAVES_MIN = 757           # 1.18 / 1.18.1：洞穴与山崖（区块头重写）
 VERSION_CAVES_NO_FLUID_MAX = 769  # 1.21.4：section 内无 fluid_count
+VERSION_CONFIG_MIN = 764          # 1.20.2：注册表移至配置阶段
+VERSION_DIMENSION_ID_MIN = 766    # 1.20.5：SpawnInfo 使用数字维度类型 ID
+VERSION_INLINE_DIMENSION_MIN = 751 # 1.16.2：Join / Respawn 携带内联维度 NBT
+VERSION_INLINE_DIMENSION_MAX = 758 # 1.19 起恢复为维度类型名
 
 
 def chunk_format_family(protocol_version: int | None) -> str:
@@ -189,38 +194,67 @@ def _dimension_key(name: str) -> str:
     return _EXACT_DIMENSION_KEYS.get(name.lower().rsplit(":", 1)[-1], name)
 
 
-def _parse_join_game_dimension(payload: bytes) -> tuple[str, str] | None:
-    """从 1.16 ~ 1.20.1 的 Join Game 里读出 (worldName, worldType)。
+def _read_world_names(buf: PacketBuffer) -> None:
+    count = buf.read_varint()
+    if not 0 <= count <= 1024:
+        raise ValueError("维度名称数量非法")
+    for _ in range(count):
+        buf.read_identifier()
 
-    结构：entityId i32, isHardcore bool, gameMode u8, previousGameMode i8,
-    [worldNames 标识符数组（1.16.2 起才有）], dimensionCodec nbt,
-    worldType 标识符（维度类型）, worldName 标识符（当前维度）。
 
-    1.16 ~ 1.16.1 没有 worldNames 数组，两种布局都试一遍；
-    都不匹配时返回 None，由调用方保留默认维度。
-    """
-    for has_world_names in (True, False):
-        buf = PacketBuffer(payload)
-        try:
-            buf.read_int()          # Entity ID
-            buf.read_bool()         # Is hardcore
-            buf.read_ubyte()        # gameMode
-            buf.read_byte()         # previousGameMode
-            if has_world_names:
-                count = buf.read_varint()
-                if not 0 <= count <= 64:
-                    continue
-                for _ in range(count):
-                    buf.read_identifier()
-            _codec, end = nbt.parse_named_tag(payload, buf.offset)
-            buf.offset = end
-            world_type = buf.read_identifier()
-            world_name = buf.read_identifier()
-        except Exception:
-            continue
-        if world_type and world_name:
-            return world_name, world_type
-    return None
+def _read_dimension_pair(
+    buf: PacketBuffer, version: int,
+) -> tuple[str, str | int | dict[str, Any]]:
+    dimension: str | int | dict[str, Any]
+    if version >= VERSION_DIMENSION_ID_MIN:
+        dimension = buf.read_varint()
+        if dimension < 0:
+            raise ValueError("维度类型 ID 非法")
+    elif VERSION_INLINE_DIMENSION_MIN <= version <= VERSION_INLINE_DIMENSION_MAX:
+        value, end = nbt.parse_named_tag(buf.data, buf.offset)
+        if not isinstance(value, dict):
+            raise ValueError("内联维度不是 NBT Compound")
+        buf.offset = end
+        dimension = value
+    else:
+        dimension = buf.read_identifier()
+        if not dimension:
+            raise ValueError("维度类型为空")
+    world_name = buf.read_identifier()
+    if not world_name:
+        raise ValueError("维度名称为空")
+    return world_name, dimension
+
+
+def _parse_join_game_dimension(
+    payload: bytes, version: int,
+) -> tuple[str, str | int | dict[str, Any], dict[str, Any] | None] | None:
+    # Minecraft Wiki Java Edition protocol/Packets: Login (play), Respawn;
+    # 版本边界由对应版本的 minecraft-data 协议表核对，不能套用最新版布局。
+    buf = PacketBuffer(payload)
+    try:
+        buf.read_int()
+        if version >= VERSION_CONFIG_MIN:
+            buf.read_bool()
+            _read_world_names(buf)
+            for _ in range(3):
+                buf.read_varint()  # max players / view distance / simulation distance
+            for _ in range(3):
+                buf.read_bool()    # reduced debug / respawn screen / limited crafting
+            return (*_read_dimension_pair(buf, version), None)
+
+        if version >= VERSION_INLINE_DIMENSION_MIN:
+            buf.read_bool()
+        buf.read_ubyte()  # game mode
+        buf.read_byte()   # previous game mode
+        _read_world_names(buf)
+        codec, end = nbt.parse_named_tag(payload, buf.offset)
+        if not isinstance(codec, dict):
+            return None
+        buf.offset = end
+        return (*_read_dimension_pair(buf, version), codec)
+    except Exception:
+        return None
 
 
 def sections_for_dimension(name: str) -> tuple[int, int]:
@@ -318,6 +352,9 @@ class ProtocolParser:
         self.player_name: str | None = None
         self.dimension: int = 0
         self.dimension_name: str = "minecraft:overworld"
+        self._dimension_types: dict[str, tuple[int, int]] = {}
+        self._dimension_type_ids: list[str] = []
+        self.enchantment_names: tuple[str, ...] = ()
         self.is_joined = False
         self._chunk_parse_warned = False
         self.compression_threshold: int = -1
@@ -386,6 +423,7 @@ class ProtocolParser:
         self.task_tracker: Callable[[Any], Any] | None = None
         # 容器内容回调：(维度, x, y, z, items) -> 协程或 None（由 extractor 提供）
         self.on_container_items: Callable[[Any, int, int, int, list], Any] | None = None
+        self.on_double_chest_items: Callable[[Any, int, int, int, list], Any] | None = None
         # DataVersion 就绪回调：登录阶段解析出 data_version 后调用，
         # 用于让提取器按服务端版本切换世界目录布局（26.1+ / ≤26.0）
         self.on_data_version: Callable[[int], Any] | None = None
@@ -410,7 +448,7 @@ class ProtocolParser:
         self._interact_candidate: int | None = None
         self._window_entity: dict[int, int] = {}
         # Chunk Biomes 的群系覆盖：(维度, 区块x, 区块z) -> 每节 64 个 biome id
-        self._biome_overrides: dict[tuple[str, int, int], list[list[int]]] = {}
+        self._biome_overrides: dict[tuple[str, int, int], tuple[int, list[list[int]]]] = {}
         # 打开中的容器窗口会话：window_id -> {pos, items}
         # （Window Items 建立基线，Set Slot 增量更新，Close Window 落盘）
         self._window_sessions: dict[int, dict[str, Any]] = {}
@@ -694,7 +732,7 @@ class ProtocolParser:
         """Login Success: UUID + String name [+ Prefixed Array of properties]
 
         UUID 形态随版本而变：1.16 起为 16 字节，此前（1.8 ~ 1.15.2）为
-        36 字符带连字符字符串——这里按首字节自适应，不依赖协议号。
+        36 字符带连字符字符串。已知协议号时不猜测首字节。
         """
         # 旧协议（< 1.20.2）没有 Login Acknowledged / 配置阶段，
         # Login Success 之后客户端直接进入 PLAY，状态机同步切换
@@ -704,7 +742,10 @@ class ProtocolParser:
         try:
             buf = PacketBuffer(payload)
             # VarInt 36 = 字符串长度（字符串 UUID 时代，≤ 1.15.2）
-            uuid_str = buf.read_string(64) if buf.peek_ubyte() == 36 else buf.read_uuid()
+            version = self.protocol_version
+            legacy = (version < VERSION_FLATTENED_MIN if version is not None
+                      else buf.peek_ubyte() == 36)
+            uuid_str = buf.read_string(64) if legacy else buf.read_uuid()
             username = buf.read_string(16)
             # 玩家数据（背包/末影箱）落盘时要用到 UUID 与名字
             self.player_data.uuid = uuid_str
@@ -738,26 +779,36 @@ class ProtocolParser:
         if self.chunk_family == "mid":
             self._try_parse_dimension_mid(payload)
             return
-        # 1.16 ~ 1.20.1：生物群系/维度类型注册表随 Join Game 的 Registry Codec 下发
-        self._try_parse_registry_codec(payload)
-        parsed = _parse_join_game_dimension(payload)
+        version = self.protocol_version
+        parsed = _parse_join_game_dimension(payload, version or VERSION_DIMENSION_ID_MIN)
         if parsed is None:
-            logger.debug(
-                f"无法解析 Join Game 维度（协议 {self.protocol_version}），保留默认主世界"
-            )
+            logger.debug(f"无法解析 Join Game 维度（协议 {version}），保留原维度")
             return
-        world_name, world_type = parsed
+        world_name, world_type, codec = parsed
+        if codec is not None:
+            self._apply_registry_codec(codec, "Join Game Registry Codec")
+        self._set_dimension(world_name, world_type)
+
+    def _set_dimension(self, world_name: str, world_type: str | int | dict[str, Any]) -> None:
+        type_name = world_name
+        if isinstance(world_type, str):
+            type_name = world_type
+        elif isinstance(world_type, int) and 0 <= world_type < len(self._dimension_type_ids):
+            type_name = self._dimension_type_ids[world_type]
+        inline = self._dimension_geometry(world_type) if isinstance(world_type, dict) else None
         self.dimension_name = world_name
-        self.dimension = DIMENSION_IDS.get(_dimension_key(world_type), 0)
-        # 高度是「维度类型」的属性：自定义维度名（如 minecraft:world2_nether）
-        # 不能按名字猜，必须用 worldType 查尺寸表
-        self.section_count, self.min_section_y = sections_for_protocol(
-            self.protocol_version, world_type
-        )
-        logger.debug(
-            f"维度 {world_name} (类型 {world_type}): {self.section_count} 节, "
-            f"最低节 Y={self.min_section_y}"
-        )
+        self.dimension = DIMENSION_IDS.get(_dimension_key(world_name),
+                                            DIMENSION_IDS.get(_dimension_key(type_name), 0))
+        default = sections_for_protocol(self.protocol_version, type_name)
+        if self.protocol_version is not None and self.protocol_version < VERSION_CAVES_MIN:
+            self.section_count, self.min_section_y = default
+        else:
+            self.section_count, self.min_section_y = (
+                inline or self._dimension_types.get(type_name, default)
+            )
+        self.entity_tracker.set_dimension(world_name)
+        logger.debug(f"维度 {world_name} (类型 {type_name}): {self.section_count} 节, "
+                     f"最低节 Y={self.min_section_y}")
 
     def _try_parse_dimension_legacy(self, payload: bytes) -> None:
         """
@@ -804,112 +855,46 @@ class ProtocolParser:
         except Exception:
             pass
 
-    # Registry Codec 里我们关心的键（1.16 ~ 1.20.1 的 Join Game 携带）
-    _CODEC_KEYS = ("minecraft:worldgen/biome", "minecraft:dimension_type")
-
-    def _try_parse_registry_codec(self, payload: bytes) -> None:
-        """
-        从 Join Game 里提取 **Registry Codec**（1.16 ~ 1.20.1）。
-
-        1.20.2 起注册表改由 CONFIGURATION 阶段的 `Registry Data` 包下发，
-        不再出现在 Join Game 里；这里找不到就静默返回。
-
-        包结构（1.16~1.20.1）:
-            Int entityId, Bool hardcore, Byte gamemode, Byte prevGamemode,
-            VarInt worldCount + Identifier[], NBT registryCodec, Identifier dimension,
-            ...
-
-        由于各版本的 `worldCount` 有无不一致（1.16.2 起才有），
-        这里**不按固定偏移解析**，而是用字节特征定位 NBT 根：
-        在载荷里查找 `\\x0a\\x00\\x00`（TAG_Compound + 空名字）且随后
-        能解析出 `minecraft:worldgen/biome` 的位置。这样与版本无关。
-        """
-        codec = self._find_registry_codec(payload)
-        if codec is None:
-            return
-        try:
-            # 维度类型：自定义高度/最低节的维度在这里，必须总是应用
-            for name, entry in self._extract_dimension_types(
-                codec.get("minecraft:dimension_type")
-            ).items():
-                self._apply_dimension_type(name, entry)
-            if not (self.biome_registry.is_network and self.biome_registry.count > 0):
-                names = self._extract_biome_names(codec.get("minecraft:worldgen/biome"))
-                if names:
-                    self.biome_registry.set_names(names, "Join Game Registry Codec")
-                    logger.debug(
-                        f"生物群系注册表: {len(names)} 项 "
-                        f"[{self.biome_registry.source}]"
-                    )
-        except Exception as exc:
-            logger.debug(f"解析 Registry Codec 失败: {exc}")
+    def _apply_registry_codec(self, codec: dict[str, Any], source: str) -> None:
+        for name, entry in self._registry_entries(codec.get("minecraft:dimension_type")):
+            self._apply_dimension_type(name, entry)
+        names = [name for name, _ in self._registry_entries(codec.get("minecraft:worldgen/biome"))]
+        if names:
+            self.biome_registry.set_names(names, source)
+            logger.debug(f"生物群系注册表: {len(names)} 项 [{source}]")
 
     @staticmethod
-    def _extract_dimension_types(node: Any) -> dict[str, Any]:
-        """
-        从 `minecraft:dimension_type` 节点提取 `{维度类型名: 定义}`。
-
-        节点形状与 biome 注册表一致：`{type: ..., value: {<name>: {...}}}`，
-        也兼容直接就是 `{<name>: {...}}` 的写法。
-        """
-        if not isinstance(node, dict):
-            return {}
-        value = node.get("value")
-        container = value if isinstance(value, dict) else node
-        return {
-            name: entry
-            for name, entry in container.items()
-            if isinstance(name, str) and name and name != "type"
-        }
-
-    def _find_registry_codec(self, payload: bytes) -> dict[str, Any] | None:
-        """用字节特征定位 Registry Codec 的 NBT 根标签"""
-        marker = b"\x0a\x00\x00"
-        start = 0
-        while True:
-            idx = payload.find(marker, start)
-            if idx < 0:
-                return None
-            start = idx + 1
-            try:
-                value, end = nbt.parse_named_tag(payload, idx)
-            except Exception:
-                continue
-            if not isinstance(value, dict):
-                continue
-            # 必须像 Registry Codec（含我们关心的键之一），且解析长度合理
-            if end - idx < 32:
-                continue
-            if any(k in value for k in self._CODEC_KEYS):
-                return value
-        return None
-
-    @staticmethod
-    def _extract_biome_names(node: Any) -> list[str]:
-        """
-        从 `minecraft:worldgen/biome` 节点提取群系名（顺序即 ID）。
-
-        该节点是 `{type: "minecraft:worldgen/biome", value: {<name>: {...}}}`，
-        其中 `value` 是 Compound，**键的顺序即注册表顺序**。
-        部分版本可能直接是 `{<name>: {...}}`，两种都兼容。
-        """
+    def _registry_entries(node: Any) -> list[tuple[str, Any]]:
         if not isinstance(node, dict):
             return []
-        value = node.get("value")
-        container = value if isinstance(value, dict) else node
-        names = [k for k in container if isinstance(k, str)]
-        return [n for n in names if n and not n.startswith("type")]
+        value = node.get("value", node)
+        if isinstance(value, list):
+            entries = [item for item in value if isinstance(item, dict)
+                       and isinstance(item.get("name"), str) and isinstance(item.get("id"), int)]
+            ordered = sorted(entries, key=lambda item: item["id"])
+            if any(item["id"] != index for index, item in enumerate(ordered)):
+                return []  # 有缺口时不要错位映射注册表 ID
+            return [(item["name"], item.get("element")) for item in ordered]
+        if isinstance(value, dict):
+            return [(name, entry) for name, entry in value.items()
+                    if isinstance(name, str) and name and name != "type"]
+        return []
 
     # ------------------------------------------------------------ 区块处理
     def _on_chunk_data_and_update_light(self, payload: bytes) -> None:
-        parsed = self._parse_chunk_payload(payload)
+        if self.debug:
+            errors: list[str] = []
+            parsed = self._parse_chunk_payload(payload, on_error=errors.append)
+        else:
+            parsed = self._parse_chunk_payload(payload)
         if parsed is not None:
             self._emit_chunk(parsed)
         elif self.debug:
+            reason = f"；{errors[0]}" if errors else ""
             logger.debug(
                 f"区块包解析失败 (协议 {self.protocol_version}, 家族 {self.chunk_family}, "
                 f"节数 {self.section_count}, 最低节 {self.min_section_y}, "
-                f"负载 {len(payload)} 字节)"
+                f"负载 {len(payload)} 字节){reason}"
             )
         elif not self._chunk_parse_warned:
             # 非 debug 也要能发现「区块全丢」：每会话只提示一次，避免刷屏
@@ -921,7 +906,9 @@ class ProtocolParser:
                 f"加 --debug 查看每次失败"
             )
 
-    def _parse_chunk_payload(self, payload: bytes) -> ParsedChunk | None:
+    def _parse_chunk_payload(
+        self, payload: bytes, *, on_error: Callable[[str], None] | None = None,
+    ) -> ParsedChunk | None:
         """按区块格式家族分派到对应的解析器"""
         family = self.chunk_family
         if family == "legacy":
@@ -950,11 +937,13 @@ class ProtocolParser:
                 section_count=self.section_count,
                 min_section_y=self.min_section_y,
                 protocol_version=self.protocol_version,
+                on_error=on_error,
             )
         return parse_chunk_data_packet(
             payload,
             section_count=self.section_count,
             min_section_y=self.min_section_y,
+            on_error=on_error,
         )
 
     def _on_chunk_data(self, payload: bytes) -> None:
@@ -972,103 +961,72 @@ class ProtocolParser:
         self._on_chunk_data_and_update_light(payload)
 
     def _on_registry_data(self, payload: bytes) -> None:
-        """
-        解析 Registry Data（配置阶段）。
-
-        注意：`minecraft:block` 属于硬编码注册表，服务端不会下发；
-        这里主要用来提取 **维度类型** 的高度信息，以便正确定位区块节。
-        包结构（1.16+）: Registry ID(Identifier)
-                       + Entries(Prefixed Array of Entry ID + Optional NBT)
-
-        其中每个 entry 的值是 **`anonymousNbt`**（类型字节 + 负载，**无名字**，
-        数据源 PrismarineJS `pc/<ver>/protocol.json` 的 `packet_registry_data`
-        → `{"name": "value", "type": ["option", "anonymousNbt"]}`）。
-        用 `parse_named_tag` 读会因把负载首字节当名字长度而报「字符串内容越界」，
-        必须用 `parse_anonymous_tag`。
-        """
+        """配置阶段注册表：764/765 单个 Codec，766+ 每个注册表一个顺序列表。"""
         try:
+            version = self.protocol_version
+            if version is not None and VERSION_CONFIG_MIN <= version < VERSION_DIMENSION_ID_MIN:
+                codec, end = nbt.parse_anonymous_tag(payload, 0)
+                if isinstance(codec, dict) and end == len(payload):
+                    self._apply_registry_codec(codec, "Registry Data")
+                return
+
             buf = PacketBuffer(payload)
             registry_id = buf.read_identifier()
-            count = buf.read_varint()
-            if count < 0 or count > 65536:
+            if registry_id not in ("minecraft:dimension_type", "minecraft:worldgen/biome",
+                                   "minecraft:enchantment"):
                 return
-            is_biome = registry_id == "minecraft:worldgen/biome"
-            is_enchantment = registry_id == "minecraft:enchantment"
-            biome_names: list[str] = []
-            enchantment_names: list[str] = []
-            if (registry_id == "minecraft:dimension_type" or is_biome
-                    or is_enchantment):
-                for _ in range(count):
-                    entry_name = buf.read_identifier()
-                    has_data = buf.read_bool()
-                    value = None
-                    if has_data:
-                        value, end = nbt.parse_anonymous_tag(buf.data, buf.offset)
-                        buf.offset = end
-                    if registry_id == "minecraft:dimension_type":
-                        if has_data and value is not None:
-                            self._apply_dimension_type(entry_name, value)
-                    elif is_biome:
-                        # 生物群系注册表：**列表顺序即 ID**
-                        biome_names.append(entry_name)
-                    else:
-                        # 附魔注册表：线上组件里的附魔 id 就是这里的下标
-                        enchantment_names.append(entry_name)
-            if is_biome and biome_names:
-                # 只在没有更完整的注册表时覆盖（同一次连接通常只发一次）
-                if self.biome_registry.count < len(biome_names):
-                    self.biome_registry.set_names(biome_names, "Registry Data")
-                logger.debug(
-                    f"生物群系注册表: {len(biome_names)} 项 "
-                    f"[{self.biome_registry.source}]"
-                )
-            if enchantment_names:
-                from .item_components import set_enchantment_names
-                set_enchantment_names(enchantment_names)
-                logger.debug(f"附魔注册表: {len(enchantment_names)} 项")
-            if self.debug:
-                logger.debug(f"Registry Data: {registry_id} ({count} 项)")
+            count = buf.read_varint()
+            if not 0 <= count <= 65536:
+                return
+            entries: list[tuple[str, Any]] = []
+            for _ in range(count):
+                name = buf.read_identifier()
+                value = None
+                if buf.read_bool():
+                    value, buf.offset = nbt.parse_anonymous_tag(payload, buf.offset)
+                entries.append((name, value))
+            if not buf.at_end():
+                return
+            names = [name for name, _ in entries]
+            if registry_id == "minecraft:dimension_type":
+                # 保留缺省 NBT 的条目位置（已知包可省略原版定义）。
+                self._dimension_type_ids = names
+                self._dimension_types.clear()
+                for name, value in entries:
+                    self._apply_dimension_type(name, value)
+            elif registry_id == "minecraft:worldgen/biome":
+                self.biome_registry.set_names(names, "Registry Data")
+            else:
+                self.enchantment_names = tuple(names)
+            logger.debug(f"Registry Data: {registry_id} ({count} 项)")
         except Exception as exc:
             logger.debug(f"解析 Registry Data 失败: {exc}")
 
+    @staticmethod
+    def _dimension_geometry(value: Any) -> tuple[int, int] | None:
+        if not isinstance(value, dict):
+            return None
+        height = value.get("height")
+        min_y = value.get("min_y")
+        if (isinstance(height, int) and 16 <= height <= 2048 and height % 16 == 0
+                and isinstance(min_y, int) and min_y % 16 == 0):
+            return height // 16, min_y // 16
+        return None
+
     def _apply_dimension_type(self, name: str, value: Any) -> None:
-        """从 dimension_type 定义中提取高度，缓存到 section 尺寸表"""
-        try:
-            if not isinstance(value, dict):
-                return
-            height = value.get("height")
-            min_y = value.get("min_y")
-            if isinstance(height, int) and 16 <= height <= 4096 and height % 16 == 0:
-                key = _dimension_key(name)
-                DIMENSION_SECTION_COUNTS[key] = height // 16
-                if isinstance(min_y, int):
-                    DIMENSION_MIN_SECTION_Y[key] = min_y // 16
-                logger.debug(
-                    f"维度 {name}: 高度 {height} (min_y={min_y}) -> "
-                    f"{height // 16} 节, 最低节 Y={min_y // 16 if isinstance(min_y, int) else '?'}"
-                )
-        except Exception:
-            pass
+        geometry = self._dimension_geometry(value)
+        if geometry is not None:
+            self._dimension_types[name] = geometry
 
     def _on_respawn(self, payload: bytes) -> None:
-        """Respawn: 切换维度后需要更新世界高度"""
-        # 1.8 与 1.9 ~ 1.12.2 的 Respawn 形状一致（Int dimension 开头），
-        # 共用 legacy 处理器
+        """Respawn: 更新维度名称及该会话的世界高度。"""
         if self.chunk_family in ("legacy", "mid"):
             self._on_respawn_legacy(payload)
             return
         try:
-            buf = PacketBuffer(payload)
-            # Dimension Type(VarInt) + Dimension Name(Identifier) + ...
-            buf.read_varint()
-            dimension_name = buf.read_identifier()
-            self.dimension_name = dimension_name
-            self.dimension = DIMENSION_IDS.get(_dimension_key(dimension_name), self.dimension)
-            self.section_count, self.min_section_y = sections_for_protocol(
-                self.protocol_version, dimension_name
-            )
-            self.entity_tracker.set_dimension(dimension_name)
-            logger.info(f"切换维度: {dimension_name} ({self.section_count} 节)")
+            self._set_dimension(*_read_dimension_pair(
+                PacketBuffer(payload), self.protocol_version or VERSION_DIMENSION_ID_MIN))
+            logger.info(f"切换维度: {self.dimension_name} ({self.section_count} 节)")
         except Exception:
             pass
 
@@ -1257,7 +1215,8 @@ class ProtocolParser:
     def _on_trade_list(self, payload: bytes) -> None:
         """Trade List：村民交易 -> 挂到对应实体，导出时写 Offers"""
         parsed = parse_trade_list(
-            payload, self._items_table(), evaluator=self._proto_evaluator)
+            payload, self._items_table(), evaluator=self._proto_evaluator,
+            enchantment_names=self.enchantment_names)
         if parsed is None:
             return
         entity_id = self._window_entity.get(parsed.window_id)
@@ -1289,14 +1248,16 @@ class ProtocolParser:
         x, y, z = pos
         # 这个容器确实被打开过，内容已经拿到了（哪怕是空容器）
         self._opened_containers.add((int(x), int(y), int(z)))
-        if self.on_container_items is not None:
+        callback = (self.on_double_chest_items if session.get("double_chest")
+                    and self.on_double_chest_items is not None else self.on_container_items)
+        if callback is not None:
             try:
                 from .item_components import to_disk_item
                 # 容器物品在进方块实体前就转成磁盘形状：1.20.5+ 是
                 # {id, count, components}，更早版本仍是 {id, Count, tag}
                 items = [to_disk_item(item, self.data_version)
                          for item in (session.get("items") or [])]
-                result = self.on_container_items(
+                result = callback(
                     self.dimension_name, x, y, z,
                     [item for item in items if item is not None])
                 if asyncio.iscoroutine(result):
@@ -1308,7 +1269,8 @@ class ProtocolParser:
         """Window Items：打开过的容器内容 -> 建立窗口会话并立即合并一次"""
         content = parse_window_items(
             payload, self.protocol_version, self._items_table(),
-            evaluator=self._proto_evaluator)
+            evaluator=self._proto_evaluator,
+            enchantment_names=self.enchantment_names)
         if content is None:
             return
         if content.window_id == 0:
@@ -1327,21 +1289,22 @@ class ProtocolParser:
         if pos is None:
             return
         # 空容器也要建会话：玩家之后放入物品的 Set Slot 依赖它
+        # 容器菜单末尾有玩家主背包和快捷栏共 36 格。旧测试/兼容包中也可能只有容器格。
+        limit = content.slot_count - 36 if content.slot_count > 36 else None
+        items = [item for item in content.items
+                 if limit is None or 0 <= int(item.get("Slot", -1)) < limit]
         self._window_sessions[content.window_id] = {
-            "pos": pos, "items": content.items,
+            "pos": pos, "items": items, "slot_limit": limit, "double_chest": limit == 54,
         }
-        if not content.items:
-            # 刚打开就是空的：不急着合并（不为空容器新建方块实体），
-            # 后续 Set Slot / 关窗时会带上真正的最终状态
-            return
-        logger.debug(f"容器内容: ({pos[0]},{pos[1]},{pos[2]}) {len(content.items)} 组物品")
+        logger.debug(f"容器内容: ({pos[0]},{pos[1]},{pos[2]}) {len(items)} 组物品")
         self._emit_container_items(content.window_id)
 
     def _on_set_slot(self, payload: bytes) -> None:
         """Set Slot：容器内拿取/放入物品的增量更新"""
         parsed = parse_set_slot(
             payload, self.protocol_version, self._items_table(),
-            evaluator=self._proto_evaluator)
+            evaluator=self._proto_evaluator,
+            enchantment_names=self.enchantment_names)
         if parsed is None:
             return
         window_id, slot_index, item = parsed
@@ -1358,6 +1321,9 @@ class ProtocolParser:
         session = self._window_sessions.get(window_id)
         if session is None:
             return          # 其它非容器窗口：忽略
+        limit = session.get("slot_limit")
+        if slot_index < 0 or (limit is not None and slot_index >= limit):
+            return
         items: list[dict[str, Any]] = session["items"]
         if item:
             item["Slot"] = nbt.Byte(slot_index)
@@ -1383,7 +1349,7 @@ class ProtocolParser:
             if not buf.at_end() or not isinstance(value, dict):
                 return
             from .protocol_json import slot_to_item
-            item = slot_to_item(value.get("contents"), self._items_table())
+            item = slot_to_item(value.get("contents"), self._items_table(), self.enchantment_names)
             if item is None:
                 return
             self.player_data.on_inventory_slot(
@@ -1450,7 +1416,8 @@ class ProtocolParser:
     def _on_entity_equipment(self, payload: bytes) -> None:
         """Entity Equipment：怪物装备 / 生物手持物"""
         self.entity_tracker.on_entity_equipment(
-            payload, self._items_table(), evaluator=self._proto_evaluator)
+            payload, self._items_table(), evaluator=self._proto_evaluator,
+            enchantment_names=self.enchantment_names)
 
     def _on_entity_metadata(self, payload: bytes) -> None:
         """Entity Metadata：生物血量 / 展示框内容"""
@@ -1459,7 +1426,8 @@ class ProtocolParser:
                     payload, self._items_table())):
             return
         self.entity_tracker.on_entity_metadata(
-            payload, self._items_table(), evaluator=self._proto_evaluator)
+            payload, self._items_table(), evaluator=self._proto_evaluator,
+            enchantment_names=self.enchantment_names)
 
     def _on_rel_entity_move(self, payload: bytes) -> None:
         """Rel Entity Move：相对位移（1/4096 格）"""
@@ -1748,6 +1716,9 @@ class ProtocolParser:
 
         # 容器补丁落盘：下次会话重发同一区块时才能把物品合并回去
         try:
+            flush_double = getattr(extractor, "flush_double_chests", None)
+            if flush_double is not None:
+                await flush_double()
             extractor.save_container_sidecar()
         except Exception as exc:
             logger.debug(f"容器补丁落盘失败: {exc}")
@@ -1758,12 +1729,12 @@ class ProtocolParser:
 
     async def _flush_biome_overrides(self, extractor) -> None:
         written = 0
-        for (dimension, chunk_x, chunk_z), sections in list(
+        for (dimension, chunk_x, chunk_z), (min_y, sections) in list(
                 self._biome_overrides.items()):
             try:
                 if await extractor.apply_biome_override(
                         dimension, chunk_x, chunk_z, sections,
-                        self.biome_registry, self.min_section_y):
+                        self.biome_registry, min_y):
                     written += 1
             except Exception as exc:
                 logger.debug(
@@ -1778,7 +1749,7 @@ class ProtocolParser:
             return None
         counts: dict[str, int] = {}
         for section in chunk.sections:
-            for biome_id in (section.biomes or []):
+            for biome_id in section_biome_ids(section):
                 name = registry.name_for(biome_id, fallback="")
                 if name:
                     counts[name] = counts.get(name, 0) + 1
@@ -2080,7 +2051,8 @@ class ProtocolParser:
         for chunk_x, chunk_z, sections in parsed:
             if not sections:
                 continue
-            self._biome_overrides[(self.dimension_name, chunk_x, chunk_z)] = sections
+            self._biome_overrides[(self.dimension_name, chunk_x, chunk_z)] = (
+                self.min_section_y, sections)
         logger.debug(f"Chunk Biomes: 收到 {len(parsed)} 个区块的群系更新")
 
     def _emit_chunk(self, parsed: ParsedChunk) -> None:
@@ -2100,8 +2072,8 @@ class ProtocolParser:
 
         # Chunk Biomes 覆盖：先于结构扫描应用，否则群系变体判定会用旧值
         biome_override = self._biome_overrides.get(key)
-        if biome_override:
-            changed = apply_biome_override(parsed, biome_override)
+        if biome_override and biome_override[0] == parsed.min_section_y:
+            changed = apply_biome_override(parsed, biome_override[1])
             if changed:
                 logger.debug(
                     f"区块 ({parsed.x}, {parsed.z}) 应用 {changed} 节群系覆盖")
@@ -2142,10 +2114,6 @@ class ProtocolParser:
         except Exception as exc:
             logger.warning(f"构建区块 ({parsed.x}, {parsed.z}) NBT 失败: {exc}")
             return
-        if pending:
-            # 构建成功后才消费：失败路径下这些更新仍会由 finalize 兜底补写
-            self.pending_block_entities.pop(key, None)
-
         chunk = ChunkData(
             x=parsed.x,
             z=parsed.z,
@@ -2167,6 +2135,9 @@ class ProtocolParser:
                         self.task_tracker(result)
                     else:
                         asyncio.create_task(result)
+                elif result is not False and pending:
+                    # 同步回调已接受；异步写入可能被去重，保留给 drain 后的原子补写。
+                    self.pending_block_entities.pop(key, None)
             except Exception:
                 logger.exception("区块回调执行失败")
 

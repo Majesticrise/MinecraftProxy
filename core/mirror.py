@@ -72,6 +72,7 @@ class MirrorSession:
         self.parser.on_chunk_complete = self.extractor.save_chunk
         self.parser.task_tracker = self.extractor.track_write
         self.parser.on_container_items = self.extractor.update_container_items
+        self.parser.on_double_chest_items = self.extractor.update_double_chest_items
         self.parser.on_data_version = self.extractor.set_data_version
 
     # ------------------------------------------------------------------ 运行
@@ -90,8 +91,10 @@ class MirrorSession:
         except Exception as exc:
             logger.error(f"镜像会话异常: {exc}", exc_info=self.server.debug)
         finally:
-            await self._finish()
-            await self._close()
+            try:
+                await self._finish()
+            finally:
+                await self._close()
 
     async def _check_magic(self) -> bool:
         try:
@@ -290,12 +293,9 @@ class MirrorServer:
             hint_task.cancel()
 
     async def shutdown(self) -> None:
-        if self.server:
-            self.server.close()
-            try:
-                await self.server.wait_closed()
-            except Exception:
-                pass
+        listener = self.server
+        if listener is not None:
+            listener.close()
         sessions = list(self.sessions)
         for session in sessions:
             await session._close()
@@ -304,4 +304,9 @@ class MirrorServer:
                 *(s.wait_closed(timeout=SESSION_SHUTDOWN_TIMEOUT) for s in sessions),
                 return_exceptions=True,
             )
+        if listener is not None:
+            try:
+                await listener.wait_closed()
+            except Exception:
+                pass
         logger.info("镜像服务已停止")

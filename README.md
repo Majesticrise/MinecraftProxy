@@ -143,7 +143,7 @@ Minecraft Java 版协议代理：在客户端与服务器之间做**字节透明
 镜像给本程序——加密与正版认证完全由客户端原有逻辑完成，agent 不接触密钥、
 不修改任何字节，只旁路复制。
 
-#### 第一步：构建 agent（需要 JDK 8+，一次即可）
+#### 第一步：构建 agent（推荐 JDK 17+，输出兼容 Java 8；一次即可）
 
 ```bash
 cd agent
@@ -455,19 +455,19 @@ java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports
 ### 本地构建
 
 ```bash
-# 1) Windows 免安装目录（onedir，不是单文件）
+# 1) 先构建 mc-mirror-agent.jar（推荐 JDK 17+；输出兼容 Java 8）
+agent\build.bat              # Windows CMD
+bash agent/build.sh          # Linux / macOS / Git Bash
+
+# 2) Windows 免安装目录（onedir，不是单文件）
 pip install -r requirements-build.txt
 python tools/build_exe.py             # 产物: dist/MinecraftProxy/ 与 dist/MinecraftProxy-<版本>-win64.zip
 python tools/build_exe.py --dry-run   # 只打印步骤，不执行
-
-# 2) mc-mirror-agent.jar（需要 JDK 8+；仓库已自带 agent/lib/*.jar）
-cd agent && build.bat       # Windows
-bash agent/build.sh         # Linux / macOS / Git Bash
 ```
 
 `tools/build_exe.py` 依次执行：清理 → PyInstaller（`MinecraftProxy.spec`，onedir）→
 复制 `agent/mc-mirror-agent.jar` 到 `dist/MinecraftProxy/agent/` → 写 `VERSION.txt` →
-打 zip → 冒烟（`--version` 与 `--doctor` 必须退出码 0）。
+打 zip → 校验 ZIP 内 JAR 与输入逐字节一致 → 冒烟（`--version` 与 `--doctor` 必须退出码 0）。
 
 产物结构：
 
@@ -489,8 +489,8 @@ dist/MinecraftProxy/
 | 工作流 | 触发 | 内容 |
 |---|---|---|
 | `ci.yml` | push 到 `main` / PR / 手动 | `lint`（ruff + mypy）、`test`（Windows + Linux × Python 3.10/3.11/3.12 跑 `run_tests.py`）、`build`（调用 `_build.yml`） |
-| `_build.yml` | 被上面两个工作流调用（`workflow_call`） | `exe`（windows-latest：先 `fetch_seed_data.py` 预取数据表再打包，上传 `MinecraftProxy-win64`）与 `agent`（ubuntu + temurin 17，`jar tf` 校验后上传 `mc-mirror-agent`） |
-| `release.yml` | push `v*` tag | 先校验 tag 与 `__version__` 一致，再复用 `_build.yml`，用 `gh release create --generate-notes` 把 zip 与 jar 挂到 Release |
+| `_build.yml` | 被上面两个工作流调用（`workflow_call`） | `agent`（Ubuntu + Temurin 17）构建并校验 JAR；`exe`（Windows）下载本次构建的 JAR 并随 ZIP 一起发布 |
+| `release.yml` | push `v*` tag | 先校验 tag 与 `__version__` 一致，再复用 `_build.yml`，首次创建 Release；重跑同一 tag 仅更新 ZIP 与 JAR，保留发布说明和其他附件 |
 
 发布流程：
 
@@ -566,8 +566,8 @@ ruff check .
 - **ViaVersion 等跨版本插件的服务器**：包 ID 与状态机被翻译，但区块负载可能仍是旧核心格式。
   本程序会自适应反推真实 section 布局并校正世界高度，实测（1.21.10 客户端 + ViaFabric
   连 1.8.9 服务器）已能正确抓取。若遇到解析失败，`--debug` 会打印
-  `区块包解析失败 (协议 …, 家族 …, 节数 …)` 便于定位；非 debug 模式也会在每个会话
-  首次失败时警告一次。
+  `区块包解析失败 (协议 …, 家族 …, 节数 …)`；现代区块还会附带失败阶段、偏移和原因。
+  非 debug 模式仍只在每个会话首次失败时警告一次。
 - **1.16 ~ 1.20.1 的 Join Game 维度解析**：按固定结构读取（`worldNames` 数组 1.16.2 起才有，
   两种布局都会尝试），世界高度取 `worldType`（维度类型）而不是维度名，因此自定义维度名
   （如 `minecraft:world2_nether`）不会被误判成下界。若仍解析不出，保留默认主世界 24 节，

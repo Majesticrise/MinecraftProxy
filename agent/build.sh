@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build mc-mirror-agent.jar (requires JDK 8+ on PATH)
+# Build mc-mirror-agent.jar (requires JDK 17+ supporting --release 8 on PATH; output is Java 8)
 set -euo pipefail
 cd "$(dirname "$0")"
 

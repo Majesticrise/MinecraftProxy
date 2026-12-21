@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid as _uuid  # noqa: F401  （保留给未来按 UUID 去重）
 from collections import defaultdict
 from typing import Any
@@ -461,7 +462,8 @@ class EntityTracker:
         self._entities[eid] = (dimension, record)
 
     def on_entity_equipment(self, payload: bytes, item_names: dict[int, str],
-                            evaluator: Any = None) -> bool:
+                            evaluator: Any = None,
+                           enchantment_names: tuple[str, ...] = ()) -> bool:
         """
         Entity Equipment：VarInt eid + [(UByte slot|0x80), Slot item] 循环。
 
@@ -488,7 +490,7 @@ class EntityTracker:
                 key = _EQUIPMENT_SLOTS.get(slot)
                 if key is None:
                     continue      # 6=body（狼甲等），暂不落盘
-                item = slot_to_item(pair.get("item"), item_names)
+                item = slot_to_item(pair.get("item"), item_names, enchantment_names)
                 if item is None:
                     return False
                 equipment[key] = item or None
@@ -497,7 +499,8 @@ class EntityTracker:
             return False
 
     def on_entity_metadata(self, payload: bytes, item_names: dict[int, str],
-                           evaluator: Any = None) -> bool:
+                           evaluator: Any = None,
+                           enchantment_names: tuple[str, ...] = ()) -> bool:
         """
         Entity Metadata：VarInt eid + [(UByte index)(VarInt type)(value)]×n + 0xFF。
 
@@ -525,12 +528,12 @@ class EntityTracker:
                 key = meta.get("key")
                 mtype = meta.get("type")
                 if is_frame and mtype == "item_stack" and "frame_item" not in record.extra:
-                    item = slot_to_item(meta.get("value"), item_names)
+                    item = slot_to_item(meta.get("value"), item_names, enchantment_names)
                     if item:
                         record.extra["frame_item"] = item
                 elif is_item and mtype == "item_stack" and "item" not in record.extra:
                     # 掉落物：内容物品就在元数据里，不取就是一堆空物品实体
-                    item = slot_to_item(meta.get("value"), item_names)
+                    item = slot_to_item(meta.get("value"), item_names, enchantment_names)
                     if item:
                         record.extra["item"] = item
                 elif mtype == "float" and key == _HEALTH_INDEX:
@@ -808,7 +811,9 @@ class EntityTracker:
 
         buckets: dict[tuple[str, int, int], list[dict[str, Any]]] = defaultdict(list)
         for _eid, (dimension, rec) in self._entities.items():
-            buckets[(dimension, int(rec.x) >> 4, int(rec.z) >> 4)].append(
+            if not (math.isfinite(rec.x) and math.isfinite(rec.z)):
+                continue
+            buckets[(dimension, math.floor(rec.x) >> 4, math.floor(rec.z) >> 4)].append(
                 _entity_nbt(rec, data_version, block_registry))
 
         total = 0

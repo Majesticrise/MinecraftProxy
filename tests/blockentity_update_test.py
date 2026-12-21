@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core.nbt as nbt
 from core.chunk_extractor import ChunkExtractor
+from core.chunk_format import ParsedChunk
 from core.protocol import ChunkData, ProtocolParser, _merge_block_entities
 
 PASS = 0
@@ -264,6 +265,35 @@ async def test_finalize_flush():
     check("写盘后暂存清空", parser.pending_block_entities == {})
 
 
+async def test_equal_resend_keeps_update():
+    with tempfile.TemporaryDirectory(prefix="be_equal_") as root_dir:
+        ex = ChunkExtractor(root_dir)
+        parser = ProtocolParser(world_dir=root_dir, allow_download=False)
+        parser.on_chunk_complete = ex.save_chunk
+        parser.task_tracker = ex.track_write
+        dimension = parser.dimension_name
+
+        def chunk():
+            return ParsedChunk(x=0, z=0, heightmaps={}, sections=[], block_entities=[{
+                "x": 5, "y": 3, "z": 2, "nbt": _update_nbt(['{"text":"old"}'] * 4, with_id=True),
+            }])
+
+        parser._emit_chunk(chunk())
+        await ex.drain()
+        parser.pending_block_entities[(dimension, 0, 0)] = [{
+            "x": 5, "y": 3, "z": 2, "nbt": _update_nbt(['{"text":"new"}'] * 4),
+        }]
+        parser._emit_chunk(chunk())
+        await ex.drain()
+        await parser.finalize_captures(root_dir, ex)
+        raw = await ex.anvil_writer.read_chunk(0, 0, dimension)
+        root, _ = nbt.parse_named_tag(raw) if raw else ({}, 0)
+        texts = root["block_entities"][0]["front_text"]["messages"]
+        check("相同完成度重发后仍补写新方块实体", 'new' in str(texts[0])
+              and ex.stats["chunks_rewritten"] == 0)
+        await ex.shutdown()
+
+
 # --------------------------------------------------------------------------
 # 5. 展示框实体字段（Facing / ItemRotation）
 # --------------------------------------------------------------------------
@@ -293,6 +323,7 @@ def main():
     test_merge_entities()
     asyncio.run(test_update_saved_chunk())
     asyncio.run(test_finalize_flush())
+    asyncio.run(test_equal_resend_keeps_update())
     test_frame_nbt()
 
     print("\n" + "-" * 72)
